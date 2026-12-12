@@ -122,4 +122,4 @@ jobs:
           cp $D/6_final.gds $GITHUB_WORKSPACE/layout-out/ 2>/dev/null || true
       - uses: actions/upload-artifact@v4
         if: always()
-        with: { name: layout-big-${{ inputs.design }}, path: layout-out }
+        with: { name: "layout-big-${{ inputs.design }}", path: layout-out }
