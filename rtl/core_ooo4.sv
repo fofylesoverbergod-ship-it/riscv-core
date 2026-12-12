@@ -783,15 +783,34 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
 
 `ifndef SYNTHESIS
   // ---------- счётчики ----------
-  longint st_replay, st_cyc, st_br, st_misp, st_robfull, st_iqfull, st_lqfull, st_regfull, st_fqshort, st_icstall, st_ckfull, st_ret [0:W];
+  longint zl_noaddr, zl_wait, zl_inflt, zl_miss, z_empty, z_ld, z_st, z_md, z_alu, z_br, z_oth, st_replay, st_cyc, st_br, st_misp, st_robfull, st_iqfull, st_lqfull, st_regfull, st_fqshort, st_icstall, st_ckfull, st_ret [0:W];
   always_ff @(posedge clk) if (rst) begin
-    st_replay<=0; st_cyc<=0; st_br<=0; st_misp<=0; st_robfull<=0; st_iqfull<=0; st_lqfull<=0; st_regfull<=0; st_fqshort<=0; st_icstall<=0; st_ckfull<=0;
+    zl_noaddr<=0; zl_wait<=0; zl_inflt<=0; zl_miss<=0; z_empty<=0; z_ld<=0; z_st<=0; z_md<=0; z_alu<=0; z_br<=0; z_oth<=0; st_replay<=0; st_cyc<=0; st_br<=0; st_misp<=0; st_robfull<=0; st_iqfull<=0; st_lqfull<=0; st_regfull<=0; st_fqshort<=0; st_icstall<=0; st_ckfull<=0;
     for (int i=0;i<=W;i++) st_ret[i] <= 0;
   end else begin
     int nb; nb = 0;
     for (int k=0;k<W;k++) if (cm[k] && (rb_br[ch[k]] || rb_jalr[ch[k]])) nb++;
     st_cyc <= st_cyc + 1; st_br <= st_br + nb; st_misp <= st_misp + rec + (flush && !rb_rp[fh]); st_replay <= st_replay + (flush && rb_rp[fh]);
     st_ret[nc] <= st_ret[nc] + 1;
+    if (nc == 0 && !flush) begin
+      if (rob_n == 0) z_empty <= z_empty + 1;
+      else if (rb_mem[rob_h] && !rb_st[rob_h]) begin
+        z_ld <= z_ld + 1;
+        if (!lq_av[lq_h]) zl_noaddr <= zl_noaddr + 1;
+        else if (!lq_iss[lq_h]) zl_wait <= zl_wait + 1;
+        else if (lq_rdy[lq_h] > now + 4) zl_miss <= zl_miss + 1;
+        else zl_inflt <= zl_inflt + 1;
+      end
+      else if (rb_st[rob_h]) z_st <= z_st + 1;
+      else if (rb_br[rob_h] || rb_jalr[rob_h]) z_br <= z_br + 1;
+      else begin
+        logic md; md = 0;
+        for (int i=0;i<NQ;i++) if (iq_v[i] && iq_rob[i]==rob_h && iq_cls[i]==C_MD) md = 1;
+        if (md || (dv_busy && dv_rob==rob_h)) z_md <= z_md + 1;
+        else for (int i=0;i<MUL_LAT;i++) if (m_v[i] && m_rob[i]==rob_h) md = 1;
+        if (md) z_md <= z_md + 1; else z_alu <= z_alu + 1;
+      end
+    end
     if (nd < W && !flush && !rec) begin
       if (fq_n < W) st_fqshort <= st_fqshort + 1;
       else if (rob_n + RW'(W) > ROBCAP) st_robfull <= st_robfull + 1;
@@ -805,7 +824,7 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
   final begin
     $display("[hart %0d] тактов=%0d ветвлений=%0d ошибок предсказания=%0d (%.1f%%) | неполная выдача: выборка=%0d ROB=%0d IQ=%0d LSQ=%0d регистры=%0d прочее=%0d | I$ стоит=%0d",
       HARTID, st_cyc, st_br, st_misp, 100.0*st_misp/(st_br+1), st_fqshort, st_robfull, st_iqfull, st_lqfull, st_regfull, st_ckfull, st_icstall);
-    $display("[hart %0d] повторов загрузок=%0d", HARTID, st_replay);
+    $display("[hart %0d] повторов загрузок=%0d | 0 отставлено: ROB пуст=%0d загрузка=%0d (нет адреса=%0d ждёт порт=%0d в L1=%0d промах=%0d) сохранение=%0d ветвление=%0d mul/div=%0d alu=%0d", HARTID, st_replay, z_empty, z_ld, zl_noaddr, zl_wait, zl_inflt, zl_miss, z_st, z_br, z_md, z_alu);
     $write("[hart %0d] отставлено за такт:", HARTID);
     for (int i=0;i<=W;i++) $write(" %0d→%0d%%", i, 100*st_ret[i]/(st_cyc+1));
     $display("");

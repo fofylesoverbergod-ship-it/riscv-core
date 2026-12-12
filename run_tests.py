@@ -61,6 +61,10 @@ def build_vl(rtl, defs):
     r = sh(["make", "-j2", "-C", mdir, "-f", "Vtb.mk", "OPT_GLOBAL=-O2", "OPT_FAST=-O2", "OPT_SLOW=-O1", "PYTHON3=" + os.environ["PYTHON3"], "Vsim"])
     if r.returncode:
         raise RuntimeError((r.stdout + r.stderr)[-3000:])
+    # промежуточные файлы компилятора — ~300 МБ на сборку, а на диске C мало места
+    for pat in ("*.o", "*.gch", "*.a", "*.d"):
+        for f in glob.glob(os.path.join(mdir, pat)):
+            os.remove(f)
     return exe
 
 def run_sim(sim, hexf, maxc):
