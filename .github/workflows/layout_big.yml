@@ -12,6 +12,22 @@ env:
   CFG: flow/${{ inputs.design }}/config.mk
 
 jobs:
+  diag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    container: openroad/orfs:latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: грубая статистика синтеза
+        shell: bash
+        run: |
+          source /OpenROAD-flow-scripts/env.sh
+          yosys -m slang -p "read_slang -DSYNTHESIS --top core_ooo4 rtl/core_ooo4.sv rtl/div_iter.sv; hierarchy -top core_ooo4; proc; flatten; opt -fast; memory -nomap; opt -fast; tee -o stat_mem.txt stat -width; memory_map; opt -fast; techmap; opt -fast; tee -o stat_gates.txt stat" > diag.log 2>&1 || true
+          tail -40 diag.log; cat stat_mem.txt | head -150 || true; cat stat_gates.txt | head -60 || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: diag, path: "stat_*.txt" }
+
   synth:
     runs-on: ubuntu-latest
     timeout-minutes: 355

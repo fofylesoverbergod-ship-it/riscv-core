@@ -174,7 +174,7 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
   // снимки RAT
   logic          ck_v [0:NCK-1];
   logic [RW-1:0] ck_rob [0:NCK-1];
-  logic [PW-1:0] ck_rat [0:NCK*32-1];
+  logic [PW-1:0] ck_rat [0:NCK-1][0:31];
   // станция резервирования
   logic          iq_v [0:NQ-1], iq_bimm [0:NQ-1], iq_br [0:NQ-1], iq_jal [0:NQ-1], iq_jalr [0:NQ-1], iq_st [0:NQ-1];
   logic          iq_r1 [0:NQ-1], iq_r2 [0:NQ-1], iq_we [0:NQ-1];
@@ -206,6 +206,8 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
   logic flush; logic [31:0] flush_pc;
   logic rec; logic [RW-1:0] rec_rob, rec_age; logic [CW-1:0] rec_ck; logic [31:0] rec_npc; logic rec_tk, rec_br;
   logic [NP-1:0] rec_free; logic [LW:0] rec_lqn;
+  logic [LW-1:0] lrel [0:NL-1]; logic lval [0:NL-1];
+  always_comb for (int i=0;i<NL;i++) begin lrel[i] = LW'(i) - lq_h; lval[i] = {1'b0, lrel[i]} < lq_n; end
   function automatic logic [RW-1:0] age_of(input logic [RW-1:0] r); return r - rob_h; endfunction
   // запись результатов
   logic          wv [0:NWB-1]; logic [PW-1:0] wp [0:NWB-1]; logic [31:0] wd [0:NWB-1];
@@ -421,10 +423,8 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
     for (int i=0;i<NR;i++)
       if (age_of(RW'(i)) > rec_age && {1'b0, age_of(RW'(i))} < rob_n && rb_we[i]) rec_free[rb_pd[i]] = 1'b1;
     rec_lqn = 0;
-    for (int i=0;i<NL;i++) begin
-      p = lq_h + LW'(i);
-      if (i < lq_n && age_of(lq_rob[p]) < rec_age) rec_lqn = rec_lqn + 1'b1;
-    end
+    for (int i=0;i<NL;i++)
+      if (lval[i] && age_of(lq_rob[i]) < rec_age) rec_lqn = rec_lqn + 1'b1;
   end
 
   // ======================= ПАМЯТЬ =======================
@@ -445,34 +445,47 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
   always_comb begin
     logic stop, found, fi, unk; logic [LW-1:0] p; logic [31:0] w, sh;
     li_v = 0; li_e = 0; stop = 0; fi = 0; unk = 0;
-    for (int i=0;i<NL;i++) begin
-      p = lq_h + LW'(i);
-      if (i < lq_n && !stop && !fi) begin
-        if (lq_amo[p]) stop = 1;
-        else if (lq_st[p]) begin if (!lq_av[p]) unk = 1; end
+    // самая старая загрузка, готовая идти в кэш: каждая запись сравнивает свой возраст сама
+    begin
+      logic [LW-1:0] best;
+      best = '1;
+      for (int j=0;j<NL;j++) begin
+        logic blk, ukn;
+        blk = 0; ukn = 0;
+        for (int i=0;i<NL;i++) if (lval[i] && lrel[i] < lrel[j]) begin
+          if (lq_amo[i]) blk = 1;
+          if (lq_st[i] && !lq_av[i]) ukn = 1;
+        end
         // загрузка обгоняет сохранения с неизвестным адресом, если её нет в таблице «осторожных»
-        else if (lq_av[p] && !lq_done[p] && !lq_iss[p] && !(unk && lq_wt[p])) begin li_e = p; fi = 1; end
+        if (lval[j] && !lq_st[j] && !lq_amo[j] && lq_av[j] && !lq_done[j] && !lq_iss[j] && !blk && !(ukn && lq_wt[j]) &&
+            (!fi || lrel[j] < best)) begin li_e = LW'(j); best = lrel[j]; fi = 1; end
       end
     end
     li_v = fi && !flush;
     li_rdy = dh0 ? ((dr0 > now + (L1_LAT-2)) ? dr0 : now + (L1_LAT-2))
                  : now + ((l2_hit[0] ? L2_LAT : MEM_LAT) - 2);
     ld_v = 0; ld_e = 0; found = 0;
-    for (int i=0;i<NL;i++) begin
-      p = lq_h + LW'(i);
-      if (i < lq_n && !found && !lq_st[p] && !lq_amo[p] && lq_iss[p] && !lq_done[p] && lq_rdy[p] <= now) begin ld_e = p; found = 1; end
+    begin
+      logic [LW-1:0] best; best = '1;
+      for (int i=0;i<NL;i++)
+        if (lval[i] && !lq_st[i] && !lq_amo[i] && lq_iss[i] && !lq_done[i] && lq_rdy[i] <= now && (!found || lrel[i] < best)) begin
+          ld_e = LW'(i); best = lrel[i]; found = 1;
+        end
     end
     ld_v = found && !flush && !amo_go;
+    // пересылка из старших сохранений: на каждый байт — самое молодое из них
     w = dmem_rdata;
-    for (int i=0;i<NL;i++) begin
-      p = lq_h + LW'(i);
-      if (i < lq_n && LW'(p - lq_h) < LW'(ld_e - lq_h) && lq_st[p] && lq_av[p] && lq_addr[p][31:2]==lq_addr[ld_e][31:2]) begin
-        logic [31:0] sd; logic [3:0] sm; logic [1:0] o;
-        o  = lq_addr[p][1:0];
-        sd = lq_f3[p][1:0]==2'd0 ? {4{lq_data[p][7:0]}} : lq_f3[p][1:0]==2'd1 ? {2{lq_data[p][15:0]}} : lq_data[p];
-        sm = lq_f3[p][1:0]==2'd0 ? (4'b0001 << o) : lq_f3[p][1:0]==2'd1 ? (o[1] ? 4'b1100 : 4'b0011) : 4'b1111;
-        for (int b=0;b<4;b++) if (sm[b]) w[b*8 +: 8] = sd[b*8 +: 8];
-      end
+    begin
+      logic [LW-1:0] bb [0:3]; logic bf [0:3];
+      for (int b=0;b<4;b++) begin bb[b] = '0; bf[b] = 0; end
+      for (int i=0;i<NL;i++)
+        if (lval[i] && lrel[i] < lrel[ld_e] && lq_st[i] && lq_av[i] && lq_addr[i][31:2]==lq_addr[ld_e][31:2]) begin
+          logic [31:0] sd; logic [3:0] sm; logic [1:0] o;
+          o  = lq_addr[i][1:0];
+          sd = lq_f3[i][1:0]==2'd0 ? {4{lq_data[i][7:0]}} : lq_f3[i][1:0]==2'd1 ? {2{lq_data[i][15:0]}} : lq_data[i];
+          sm = lq_f3[i][1:0]==2'd0 ? (4'b0001 << o) : lq_f3[i][1:0]==2'd1 ? (o[1] ? 4'b1100 : 4'b0011) : 4'b1111;
+          for (int b=0;b<4;b++) if (sm[b] && (!bf[b] || lrel[i] > bb[b])) begin w[b*8 +: 8] = sd[b*8 +: 8]; bb[b] = lrel[i]; bf[b] = 1; end
+        end
     end
     sh = w >> {lq_addr[ld_e][1:0], 3'b000};
     case (lq_f3[ld_e])
@@ -623,11 +636,9 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
           rb_done[iq_rob[ig[n]]] <= 1;
           // адрес сохранения стал известен: младшие загрузки, уже прочитавшие это слово, — на повтор
           sa = prf[iq_p1[ig[n]]] + iq_imm[ig[n]]; sage = age_of(iq_rob[ig[n]]);
-          for (int i=0;i<NL;i++) begin
-            p = lq_h + LW'(i);
-            if (i < lq_n && !lq_st[p] && !lq_amo[p] && age_of(lq_rob[p]) > sage &&
-                (lq_done[p] || (ld_v && ld_e == p)) && lq_addr[p][31:2] == sa[31:2]) rb_rp[lq_rob[p]] <= 1;
-          end
+          for (int i=0;i<NL;i++)
+            if (lval[i] && !lq_st[i] && !lq_amo[i] && age_of(lq_rob[i]) > sage &&
+                (lq_done[i] || (ld_v && ld_e == LW'(i))) && lq_addr[i][31:2] == sa[31:2]) rb_rp[lq_rob[i]] <= 1;
         end
       end
 
@@ -702,7 +713,6 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
         if (d.we) begin rat[d.rd] <= spd[k]; rdy[spd[k]] <= 1'b0; freev[spd[k]] <= 1'b0; end
         if (d.br | d.jalr) begin
           ck_v[sck[k]] <= 1; ck_rob[sck[k]] <= r;
-          for (int i=0;i<32;i++) ck_rat[sck[k]*32 + i] <= rak[k*32 + i];
         end
         if (!d.noiq) begin
           iq_v[q] <= 1; iq_cls[q] <= (d.ld | d.st | d.amo) ? C_MEM : d.md ? C_MD : C_ALU;
@@ -718,6 +728,11 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
           lq_f3[l] <= d.f3; lq_pd[l] <= spd[k]; lq_rob[l] <= r;
         end
       end
+      // снимки RAT: каждая контрольная точка выбирает свой слот (4:1), без портов записи на весь массив
+      for (int c=0;c<NCK;c++)
+        for (int k=0;k<W;k++)
+          if (k < nd && (dk[k].br | dk[k].jalr) && sck[k] == CW'(c))
+            for (int i=0;i<32;i++) ck_rat[c][i] <= rak[k*32 + i];
       rob_t <= rob_t + RW'(nd);
       rob_n <= rob_n + (RW+1)'(nd) - (RW+1)'(nc);
       lq_t  <= lq_t + LW'(nmem_nd);
@@ -756,7 +771,7 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
         rob_n <= {1'b0, rec_age} + 1'b1 - (RW+1)'(nc);
         lq_t  <= lq_h + LW'(rec_lqn);
         lq_n  <= rec_lqn - (LW+1)'(nm);
-        for (int i=0;i<32;i++) rat[i] <= ck_rat[rec_ck*32 + i];
+        for (int i=0;i<32;i++) rat[i] <= ck_rat[rec_ck][i];
         for (int i=0;i<NP;i++) if (rec_free[i]) freev[i] <= 1'b1;
         for (int i=0;i<NQ;i++) if (iq_v[i] && age_of(iq_rob[i]) > rec_age) iq_v[i] <= 0;
         for (int i=0;i<NCK;i++) if (ck_v[i] && age_of(ck_rob[i]) > rec_age) ck_v[i] <= 0;
