@@ -174,7 +174,7 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
   // снимки RAT
   logic          ck_v [0:NCK-1];
   logic [RW-1:0] ck_rob [0:NCK-1];
-  logic [PW-1:0] ck_rat [0:NCK-1][0:31];
+  logic [NCK-1:0][32*PW-1:0] ck_rat;     // снимки RAT — обычные регистры, не память
   // станция резервирования
   logic          iq_v [0:NQ-1], iq_bimm [0:NQ-1], iq_br [0:NQ-1], iq_jal [0:NQ-1], iq_jalr [0:NQ-1], iq_st [0:NQ-1];
   logic          iq_r1 [0:NQ-1], iq_r2 [0:NQ-1], iq_we [0:NQ-1];
@@ -574,6 +574,14 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
     wv[NA+3] = amo_go && lq_we[lq_h];             wp[NA+3] = lq_pd[lq_h];      wd[NA+3] = amo_rd;
   end
 
+  // снимки RAT: каждая контрольная точка выбирает свой слот диспетчеризации (W:1)
+  always_ff @(posedge clk)
+    if (!rst)
+      for (int c=0;c<NCK;c++)
+        for (int k=0;k<W;k++)
+          if (k < nd && (dk[k].br | dk[k].jalr) && sck[k] == CW'(c))
+            for (int i=0;i<32;i++) ck_rat[c][i*PW +: PW] <= rak[k*32 + i];
+
   // ======================= ТАКТ =======================
   always_ff @(posedge clk) begin
     if (rst) begin
@@ -583,8 +591,11 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
       for (int i=0;i<MUL_LAT;i++) m_v[i] <= 0;
       for (int i=0;i<NQ;i++) iq_v[i] <= 0;
       for (int i=0;i<(1<<BB);i++) btb_v[i] <= 0;
+`ifndef SYNTHESIS
+      // в железе таблицы предсказателя не сбрасываются (как SRAM): начальное содержимое лишь портит первые предсказания
       for (int i=0;i<(1<<PB);i++) pht[i] <= 2'b01;
       for (int i=0;i<(1<<CB);i++) begin bim[i] <= 2'b01; cho[i] <= 2'b01; end
+`endif
 `ifdef TAGE
       t_tick <= 0;
       for (int i=0;i<NT;i++) for (int j=0;j<(1<<TI);j++) begin t_v[i][j] <= 0; t_u[i][j] <= 0; end
@@ -728,11 +739,6 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
           lq_f3[l] <= d.f3; lq_pd[l] <= spd[k]; lq_rob[l] <= r;
         end
       end
-      // снимки RAT: каждая контрольная точка выбирает свой слот (4:1), без портов записи на весь массив
-      for (int c=0;c<NCK;c++)
-        for (int k=0;k<W;k++)
-          if (k < nd && (dk[k].br | dk[k].jalr) && sck[k] == CW'(c))
-            for (int i=0;i<32;i++) ck_rat[c][i] <= rak[k*32 + i];
       rob_t <= rob_t + RW'(nd);
       rob_n <= rob_n + (RW+1)'(nd) - (RW+1)'(nc);
       lq_t  <= lq_t + LW'(nmem_nd);
@@ -771,7 +777,7 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
         rob_n <= {1'b0, rec_age} + 1'b1 - (RW+1)'(nc);
         lq_t  <= lq_h + LW'(rec_lqn);
         lq_n  <= rec_lqn - (LW+1)'(nm);
-        for (int i=0;i<32;i++) rat[i] <= ck_rat[rec_ck][i];
+        for (int i=0;i<32;i++) rat[i] <= ck_rat[rec_ck][i*PW +: PW];
         for (int i=0;i<NP;i++) if (rec_free[i]) freev[i] <= 1'b1;
         for (int i=0;i<NQ;i++) if (iq_v[i] && age_of(iq_rob[i]) > rec_age) iq_v[i] <= 0;
         for (int i=0;i<NCK;i++) if (ck_v[i] && age_of(ck_rob[i]) > rec_age) ck_v[i] <= 0;
