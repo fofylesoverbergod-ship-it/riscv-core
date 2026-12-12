@@ -264,6 +264,15 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
   logic rec; logic [RW-1:0] rec_rob, rec_age; logic [CW-1:0] rec_ck; logic [31:0] rec_npc; logic rec_tk, rec_br;
   // восстановление в два такта: такт 1 — найти ошибку и запомнить (rq_*), такт 2 — откатить (rec)
   logic det; logic [RW-1:0] det_rob; logic [CW-1:0] det_ck; logic [31:0] det_npc; logic det_tk, det_br;
+  // стадия исполнения ALU (выбор и исполнение — разные такты; пробуждение зависимых — в момент выбора)
+  logic          xs_v [0:NA-1], xs_bimm [0:NA-1], xs_br [0:NA-1], xs_jal [0:NA-1], xs_jalr [0:NA-1], xs_we [0:NA-1];
+  logic [1:0]    xs_asrc [0:NA-1]; logic [3:0] xs_alu [0:NA-1]; logic [2:0] xs_f3 [0:NA-1]; logic [CW-1:0] xs_ck [0:NA-1];
+  logic [31:0]   xs_imm [0:NA-1], xs_pc [0:NA-1], xs_pn [0:NA-1];
+  logic [PW-1:0] xs_p1 [0:NA-1], xs_p2 [0:NA-1], xs_pd [0:NA-1];
+  logic [RW-1:0] xs_rob [0:NA-1];
+  logic          xv [0:NA-1];
+  logic [$clog2(NQ)-1:0] ia [0:NA-1], ig [0:NG-1], im;
+  logic va [0:NA-1], vg [0:NG-1], vm;
   logic fl_pend; logic [NP-1:0] used_a;  // сброс в два такта: восстановить RAT из arat следующим тактом
   always_comb begin used_a = '0; for (int i=0;i<32;i++) used_a[arat[i]] = 1'b1; end
   logic rq_v; logic [RW-1:0] rq_rob; logic [CW-1:0] rq_ck; logic [31:0] rq_npc; logic rq_tk, rq_br;
@@ -276,6 +285,13 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
   function automatic logic wk(input logic [PW-1:0] p);
     logic h; h = 0;
     for (int i=0;i<NWB;i++) if (wv[i] && wp[i]==p) h = 1;
+    return h;
+  endfunction
+  // раннее пробуждение: результат ALU, выбранной в этом такте, будет в PRF к исполнению следующей ALU-операции
+  function automatic logic sw(input logic [PW-1:0] p);
+    logic h; h = 0;
+    for (int n=0;n<NA;n++) if (va[n] && iq_we[ia[n]] && iq_pd[ia[n]]==p) h = 1;
+    if (m_v[MUL_LAT-2] && m_we[MUL_LAT-2] && m_pd[MUL_LAT-2]==p) h = 1;   // умножение запишет результат в конце следующего такта
     return h;
   endfunction
 
@@ -459,11 +475,9 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
   end
 
   // ======================= ВЫДАЧА / ИСПОЛНЕНИЕ =======================
-  logic [$clog2(NQ)-1:0] ia [0:NA-1], ig [0:NG-1], im;
-  logic va [0:NA-1], vg [0:NG-1], vm;
   // самая старая из отмеченных записей IQ — деревом (глубина log2 NQ), а не цепочкой из NQ сравнений
+  // возраст — регистр (относительно головы ROB прошлого такта): порядок тот же, а rob_h не разводится на выбор
   logic [RW-1:0] iq_age [0:NQ-1];
-  always_comb for (int i=0;i<NQ;i++) iq_age[i] = age_of(iq_rob[i]);
   function automatic logic [$clog2(NQ):0] oldest(input logic [NQ-1:0] m, input logic [NQ*RW-1:0] ag);
     logic tv [0:NQ-1]; logic [RW-1:0] ta [0:NQ-1]; logic [$clog2(NQ)-1:0] ti [0:NQ-1];
     for (int i=0;i<NQ;i++) begin tv[i] = m[i]; ta[i] = ag[i*RW +: RW]; ti[i] = i[$clog2(NQ)-1:0]; end
@@ -557,16 +571,16 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
   logic [31:0] xr [0:NA-1], xnpc [0:NA-1]; logic xtk [0:NA-1], xmis [0:NA-1];
   always_comb begin
     for (int n=0;n<NA;n++) begin
-      logic [$clog2(NQ)-1:0] e; logic [31:0] a, b, oa, ob, tgt;
-      e  = ia[n];
-      a  = prf[iq_p1[e]]; b = prf[iq_p2[e]];
-      oa = iq_asrc[e]==2'd1 ? iq_pc[e] : iq_asrc[e]==2'd2 ? 32'd0 : a;
-      ob = iq_bimm[e] ? iq_imm[e] : b;
-      xr[n]   = (iq_jal[e] || iq_jalr[e]) ? iq_pc[e] + 32'd4 : alu_f(iq_alu[e], oa, ob);
-      xtk[n]  = iq_br[e] ? br_f(iq_f3[e], a, b) : (iq_jal[e] || iq_jalr[e]);
-      tgt     = iq_jalr[e] ? ((a + iq_imm[e]) & ~32'd1) : iq_pc[e] + iq_imm[e];
-      xnpc[n] = xtk[n] ? tgt : iq_pc[e] + 32'd4;
-      xmis[n] = (iq_br[e] || iq_jalr[e]) && xnpc[n] != iq_pn[e];
+      logic [31:0] a, b, oa, ob, tgt;
+      xv[n] = xs_v[n] && !flush;
+      a  = prf[xs_p1[n]]; b = prf[xs_p2[n]];
+      oa = xs_asrc[n]==2'd1 ? xs_pc[n] : xs_asrc[n]==2'd2 ? 32'd0 : a;
+      ob = xs_bimm[n] ? xs_imm[n] : b;
+      xr[n]   = (xs_jal[n] || xs_jalr[n]) ? xs_pc[n] + 32'd4 : alu_f(xs_alu[n], oa, ob);
+      xtk[n]  = xs_br[n] ? br_f(xs_f3[n], a, b) : (xs_jal[n] || xs_jalr[n]);
+      tgt     = xs_jalr[n] ? ((a + xs_imm[n]) & ~32'd1) : xs_pc[n] + xs_imm[n];
+      xnpc[n] = xtk[n] ? tgt : xs_pc[n] + 32'd4;
+      xmis[n] = (xs_br[n] || xs_jalr[n]) && xnpc[n] != xs_pn[n];
     end
   end
   wire [31:0] md_res = md_f(iq_f3[im], prf[iq_p1[im]], prf[iq_p2[im]]);
@@ -577,9 +591,9 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
   always_comb begin
     logic [LW-1:0] p; logic [RW-1:0] best;
     det = 0; det_rob = 0; det_ck = 0; det_npc = 0; det_tk = 0; det_br = 0; best = '1;
-    for (int n=0;n<NA;n++) if (va[n] && xmis[n] && (!det || age_of(iq_rob[ia[n]]) < best)) begin
-      det = 1; best = age_of(iq_rob[ia[n]]);
-      det_rob = iq_rob[ia[n]]; det_ck = iq_ck[ia[n]]; det_npc = xnpc[n]; det_tk = xtk[n]; det_br = iq_br[ia[n]];
+    for (int n=0;n<NA;n++) if (xv[n] && xmis[n] && (!det || age_of(xs_rob[n]) < best)) begin
+      det = 1; best = age_of(xs_rob[n]);
+      det_rob = xs_rob[n]; det_ck = xs_ck[n]; det_npc = xnpc[n]; det_tk = xtk[n]; det_br = xs_br[n];
     end
     // откат по запомненному с прошлого такта
     rec = rq_v && !flush; rec_rob = rq_rob; rec_ck = rq_ck; rec_npc = rq_npc; rec_tk = rq_tk; rec_br = rq_br;
@@ -878,7 +892,7 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
   end
 
   always_comb begin
-    for (int n=0;n<NA;n++) begin wv[n] = va[n] && iq_we[ia[n]]; wp[n] = iq_pd[ia[n]]; wd[n] = xr[n]; end
+    for (int n=0;n<NA;n++) begin wv[n] = xv[n] && xs_we[n]; wp[n] = xs_pd[n]; wd[n] = xr[n]; end
     wv[NA]   = m_v[MUL_LAT-1] && m_we[MUL_LAT-1]; wp[NA]   = m_pd[MUL_LAT-1]; wd[NA]   = m_res[MUL_LAT-1];
     wv[NA+1] = dv_busy && dv_ready && dv_we;     wp[NA+1] = dv_pd;            wd[NA+1] = dv_res;
     wv[NA+2] = ld_v && lq_we[ld_e];               wp[NA+2] = lq_pd[ld_e];      wd[NA+2] = ld_val;
@@ -901,6 +915,7 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
       dv_busy <= 0; resv_v <= 0;
       for (int i=0;i<MUL_LAT;i++) m_v[i] <= 0;
       for (int i=0;i<NQ;i++) iq_v[i] <= 0;
+      for (int i=0;i<NA;i++) xs_v[i] <= 0;
       for (int i=0;i<(1<<BB);i++) btb_v[i] <= 0;
 `ifndef SYNTHESIS
       // в железе таблицы предсказателя не сбрасываются (как SRAM): начальное содержимое лишь портит первые предсказания
@@ -933,11 +948,23 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
 `endif
       // ---------- результаты ----------
       for (int k=0;k<NWB;k++) if (wv[k]) begin prf[wp[k]] <= wd[k]; rdy[wp[k]] <= 1'b1; end
-      for (int n=0;n<NA;n++) if (va[n]) begin
-        rb_done[iq_rob[ia[n]]] <= 1; rb_tk[iq_rob[ia[n]]] <= xtk[n]; rb_npc[iq_rob[ia[n]]] <= xnpc[n];
-        rb_misp[iq_rob[ia[n]]] <= 0; iq_v[ia[n]] <= 0;
-        if (xtk[n] && xnpc[n][1]) begin rb_exc[iq_rob[ia[n]]] <= 1; rb_cause[iq_rob[ia[n]]] <= 4'd0; rb_tval[iq_rob[ia[n]]] <= xnpc[n]; end
-        if ((iq_br[ia[n]] || iq_jalr[ia[n]]) && !xmis[n]) ck_v[iq_ck[ia[n]]] <= 0;   // ошибившееся — освободит откат
+      for (int n=0;n<NA;n++) if (xv[n]) begin
+        rb_done[xs_rob[n]] <= 1; rb_tk[xs_rob[n]] <= xtk[n]; rb_npc[xs_rob[n]] <= xnpc[n];
+        rb_misp[xs_rob[n]] <= 0;
+        if (xtk[n] && xnpc[n][1]) begin rb_exc[xs_rob[n]] <= 1; rb_cause[xs_rob[n]] <= 4'd0; rb_tval[xs_rob[n]] <= xnpc[n]; end
+        if ((xs_br[n] || xs_jalr[n]) && !xmis[n]) ck_v[xs_ck[n]] <= 0;   // ошибившееся — освободит откат
+      end
+      // выбор ALU: запись уходит из IQ в стадию исполнения; выбранное в такт отката и моложе него — не исполнять
+      for (int n=0;n<NA;n++) begin
+        xs_v[n] <= va[n] && !(rec && age_of(iq_rob[ia[n]]) > rec_age);
+        xs_bimm[n] <= iq_bimm[ia[n]]; xs_br[n] <= iq_br[ia[n]]; xs_jal[n] <= iq_jal[ia[n]]; xs_jalr[n] <= iq_jalr[ia[n]];
+        xs_we[n] <= iq_we[ia[n]]; xs_asrc[n] <= iq_asrc[ia[n]]; xs_alu[n] <= iq_alu[ia[n]]; xs_f3[n] <= iq_f3[ia[n]];
+        xs_ck[n] <= iq_ck[ia[n]]; xs_imm[n] <= iq_imm[ia[n]]; xs_pc[n] <= iq_pc[ia[n]]; xs_pn[n] <= iq_pn[ia[n]];
+        xs_p1[n] <= iq_p1[ia[n]]; xs_p2[n] <= iq_p2[ia[n]]; xs_pd[n] <= iq_pd[ia[n]]; xs_rob[n] <= iq_rob[ia[n]];
+        if (va[n]) begin
+          iq_v[ia[n]] <= 0;
+          if (iq_we[ia[n]]) rdy[iq_pd[ia[n]]] <= 1'b1;
+        end
       end
       if (m_v[MUL_LAT-1]) rb_done[m_rob[MUL_LAT-1]] <= 1;
       if (dv_busy && dv_ready) begin rb_done[dv_rob] <= 1; dv_busy <= 0; end
@@ -951,8 +978,9 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
       end
       if ((WBC ? (o_gm_v && o_gm_a[31:6]==resv_a[31:6]) : (snoop_we && snoop_addr[31:2]==resv_a[31:2])) && !(amo_go && lq_aop[lq_h]==5'b00010)) resv_v <= 0;
       for (int i=0;i<NQ;i++) begin
-        if (wk(iq_p1[i])) iq_r1[i] <= 1;
-        if (wk(iq_p2[i])) iq_r2[i] <= 1;
+        if (wk(iq_p1[i]) || (iq_cls[i]==C_ALU && sw(iq_p1[i]))) iq_r1[i] <= 1;
+        if (wk(iq_p2[i]) || (iq_cls[i]==C_ALU && sw(iq_p2[i]))) iq_r2[i] <= 1;
+        iq_age[i] <= age_of(iq_rob[i]);
       end
       for (int i=MUL_LAT-1;i>0;i--) begin m_v[i] <= m_v[i-1]; m_we[i] <= m_we[i-1]; m_pd[i] <= m_pd[i-1]; m_rob[i] <= m_rob[i-1]; m_res[i] <= m_res[i-1]; end
       m_v[0] <= 0;
@@ -1141,7 +1169,7 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
           iq_imm[q] <= d.imm; iq_pc[q] <= dpc[k]; iq_pn[q] <= dpn[k];
           iq_br[q] <= d.br; iq_jal[q] <= d.jal; iq_jalr[q] <= d.jalr; iq_st[q] <= d.st | d.amo;
           iq_p1[q] <= sp1[k]; iq_p2[q] <= sp2[k]; iq_r1[q] <= sr1[k]; iq_r2[q] <= sr2[k];
-          iq_pd[q] <= spd[k]; iq_we[q] <= d.we; iq_rob[q] <= r; iq_lq[q] <= l; iq_ck[q] <= sck[k];
+          iq_pd[q] <= spd[k]; iq_we[q] <= d.we; iq_rob[q] <= r; iq_age[q] <= age_of(r); iq_lq[q] <= l; iq_ck[q] <= sck[k];
         end
         if (d.ld | d.st | d.amo) begin
           lq_amo[l] <= d.amo; lq_aop[l] <= d.aop;
