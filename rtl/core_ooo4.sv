@@ -30,6 +30,15 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
   // подгрузка строк L1D: адрес строки -> её 64 байта из памяти (в том же такте)
   output logic [31:0] dl0_addr, dl1_addr,
   input  logic [511:0] dl0_data, dl1_data,
+  // шина MESI: свои запросы GetS (dl0_v) / GetM (dl1_v), ответы соседа, запросы соседа (o_*), вытеснение
+  output logic        dl0_v, dl1_v,
+  input  logic        dl0_sh,
+  input  logic        o_gs_v, input logic [31:0] o_gs_a,
+  input  logic        o_gm_v, input logic [31:0] o_gm_a,
+  input  logic [31:0] o_if_a,
+  output logic        ps_hit, ps_m, pm_m, pi_m,
+  output logic [511:0] ps_d, pm_d, pi_d,
+  output logic        wb_v, output logic [31:0] wb_a, output logic [511:0] wb_d,
   // подгрузка строк L1I
   output logic [31:0] il_addr,
   input  logic [511:0] il_data
@@ -321,6 +330,7 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
   assign il_addr = {pcf[31:6], 6'd0};
   logic [W*32-1:0] fw;                    // W слов выборки: из строки L1I (в синтезе — прямо из памяти команд)
   logic ic_inv;                           // fence.i у отставки — стереть L1I
+  logic po_m; logic [511:0] po_d;         // своя грязная строка в L1D для выборки команд
 `ifdef SYNTHESIS
   assign ic_h = 1'b1; assign ic_r = 32'd0; assign stat_imiss = 32'd0;
   assign fw = imem_rdata;
@@ -328,7 +338,7 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
   logic [511:0] ic_line;
   icache_data #(.SETS(64), .WAYS(8), .LB(6)) icache(.clk(clk), .rst(rst),
     .la(pcf), .h(ic_h), .r(ic_r), .line(ic_line),
-    .fv(!ic_h), .fa(pcf), .ft(ic_ft), .fd(il_data), .inv_all(ic_inv), .misses(stat_imiss));
+    .fv(!ic_h), .fa(pcf), .ft(ic_ft), .fd(po_m ? po_d : il_data), .inv_all(ic_inv), .misses(stat_imiss));
   always_comb for (int k=0;k<W;k++) fw[k*32 +: 32] = ic_line[{pcf[5:2] + 4'(k), 5'd0} +: 32];
 `endif
   wire fetch_ok = (fq_n <= NF-W) && ic_ok;
@@ -470,19 +480,34 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
   logic su_v; logic [31:0] su_a;          // своя запись в L1D (сохранение или AMO)
   // всё, что не 0x1xxxxxxx (устройства), кэшируется
   function automatic logic cacheable(input logic [31:0] a); return a[31:28] != 4'h1; endfunction
+  // ядро 1 уступает шину ядру 0: свой запрос в строку, которую ядро 0 трогает в этом такте, — повтор
+  function automatic logic bus_conf(input logic [31:0] a);
+    return HARTID != 0 && ((o_gs_v && o_gs_a[31:6] == a[31:6]) || (o_gm_v && o_gm_a[31:6] == a[31:6]));
+  endfunction
+  logic dh1w; logic [31:0] dd1;           // строка для AMO у головы: есть ли право записи, слово данных
+  logic [3:0] st_strb;
   assign dl0_addr = {lq_addr[li_e][31:6], 6'd0};
   assign dl1_addr = {df1a[31:6], 6'd0};
 `ifdef SYNTHESIS
+  localparam WBC = 0;
   assign dh0 = 1'b1; assign dh1 = 1'b1; assign dr0 = 32'd0; assign dr1 = 32'd0; assign stat_dmiss = 32'd0;
-  assign dhc = 1'b1; assign ddc = dmem_rdata;
+  assign dhc = 1'b1; assign ddc = dmem_rdata; assign dh1w = 1'b1; assign dd1 = dmem_rdata;
+  assign dl0_v = 0; assign dl1_v = 0; assign ps_hit = 0; assign ps_m = 0; assign pm_m = 0; assign pi_m = 0;
+  assign ps_d = '0; assign pm_d = '0; assign pi_d = '0; assign wb_v = 0; assign wb_a = 0; assign wb_d = '0;
 `else
-  dcache_data #(.SETS(64), .WAYS(8), .LB(6)) dcache(.clk(clk), .rst(rst),
-    .la0(lq_addr[li_e]), .h0(dh0), .r0(dr0), .la1(lq_addr[lq_h]), .h1(dh1), .r1(dr1),
+  localparam WBC = 1;                     // L1D с обратной записью, MESI
+  assign dl1_v = df1v && cacheable(df1a) && !bus_conf(df1a);
+  assign dl0_v = li_v && !dh0 && cacheable(lq_addr[li_e]) && !dl1_v && !bus_conf(lq_addr[li_e]);
+  dcache_mesi #(.SETS(64), .WAYS(8), .LB(6)) dcache(.clk(clk), .rst(rst),
+    .la0(lq_addr[li_e]), .h0(dh0), .r0(dr0), .la1(lq_addr[lq_h]), .h1(dh1), .h1w(dh1w), .r1(dr1), .d1(dd1),
     .lc(lq_addr[ld_e]), .hc(dhc), .dc(ddc),
-    .f0v(li_v && !dh0 && cacheable(lq_addr[li_e])), .f0a(lq_addr[li_e]), .f0t(li_rdy), .fd0(dl0_data),
-    .f1v(df1v && cacheable(df1a)), .f1a(df1a), .f1t(df1t), .fd1(dl1_data),
-    .sv(su_v), .sa(dmem_waddr), .sd(dmem_wdata), .sm(dmem_wstrb),
-    .iv(snoop_we), .ia(snoop_addr), .misses(stat_dmiss));
+    .f0v(dl0_v), .f0a(lq_addr[li_e]), .f0t(li_rdy), .fd0(dl0_data), .f0sh(dl0_sh),
+    .f1v(dl1_v), .f1a(df1a), .f1t(df1t), .fd1(dl1_data),
+    .sv(su_v), .sa(dmem_waddr), .sd(dmem_wdata), .sm(st_strb),
+    .gs_v(o_gs_v), .gs_a(o_gs_a), .ps_hit(ps_hit), .ps_m(ps_m), .ps_d(ps_d),
+    .gm_v(o_gm_v), .gm_a(o_gm_a), .pm_m(pm_m), .pm_d(pm_d),
+    .pi_a(o_if_a), .pi_m(pi_m), .pi_d(pi_d), .po_a(il_addr), .po_m(po_m), .po_d(po_d),
+    .wb_v(wb_v), .wb_a(wb_a), .wb_d(wb_d), .misses(stat_dmiss));
 `endif
 
   assign dmem_raddr = amo_go ? {lq_addr[lq_h][31:2], 2'b00} : {lq_addr[ld_e][31:2], 2'b00};
@@ -544,9 +569,9 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
   end
 
   always_comb begin
-    logic [31:0] o, b; o = dmem_rdata; b = lq_data[lq_h];
+    logic [31:0] o, b; o = WBC ? dd1 : dmem_rdata; b = lq_data[lq_h];
     amo_cand = !flush && rob_n >= 1 && rb_amo[rob_h] && !rb_done[rob_h] && lq_n >= 1 && lq_amo[lq_h] && lq_av[lq_h] && !amo_block;
-    amo_go = amo_cand && dh1 && dr1 <= now;
+    amo_go = amo_cand && dh1 && dh1w && dr1 <= now && !bus_conf(lq_addr[lq_h]);
     amo_wr = 1; amo_rd = o; amo_new = b;
     case (lq_aop[lq_h])
       5'b00010: amo_wr = 0;
@@ -635,7 +660,7 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
       end else if (ok && RW'(k) < rob_n && rb_rp[ch[k]]) begin
         // загрузка прочитала устаревшие данные: сброс и повтор с неё самой
         flush = 1; fh = ch[k]; flush_pc = rb_pc[ch[k]]; ok = 0;
-      end else if (ok && RW'(k) < rob_n && rb_done[ch[k]] && !(rb_st[ch[k]] && nst >= 1)) begin
+      end else if (ok && RW'(k) < rob_n && rb_done[ch[k]] && !(rb_st[ch[k]] && (nst >= 1 || bus_conf(lq_addr[lq_h + LW'(nmem)])))) begin
         cm[k] = 1; nc = nc + 1'b1;
         if (rb_st[ch[k]]) begin do_st = 1; sidx = lq_h + LW'(nmem); nst++; end
         if (rb_mem[ch[k]]) begin nmem++; nm = nm + 1'b1; end
@@ -655,15 +680,18 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
   always_comb begin
     logic [1:0] o; o = lq_addr[sidx][1:0];
     if (amo_go) begin
-      dmem_waddr = {lq_addr[lq_h][31:2], 2'b00}; dmem_wdata = amo_new; dmem_wstrb = amo_wr ? 4'b1111 : 4'b0000;
+      dmem_waddr = {lq_addr[lq_h][31:2], 2'b00}; dmem_wdata = amo_new; st_strb = amo_wr ? 4'b1111 : 4'b0000;
     end else begin
       dmem_waddr = {lq_addr[sidx][31:2], 2'b00};
       dmem_wdata = lq_f3[sidx][1:0]==2'd0 ? {4{lq_data[sidx][7:0]}} : lq_f3[sidx][1:0]==2'd1 ? {2{lq_data[sidx][15:0]}} : lq_data[sidx];
-      dmem_wstrb = !do_st ? 4'b0 : lq_f3[sidx][1:0]==2'd0 ? (4'b0001 << o) : lq_f3[sidx][1:0]==2'd1 ? (o[1] ? 4'b1100 : 4'b0011) : 4'b1111;
+      st_strb = !do_st ? 4'b0 : lq_f3[sidx][1:0]==2'd0 ? (4'b0001 << o) : lq_f3[sidx][1:0]==2'd1 ? (o[1] ? 4'b1100 : 4'b0011) : 4'b1111;
     end
-    su_v = (do_st || (amo_go && amo_wr)) && cacheable(dmem_waddr) && dmem_wstrb != 4'd0;
+    // в память напрямую — только устройства (с обратной записью кэшируемое пишется лишь в L1D)
+    dmem_wstrb = (WBC && cacheable(dmem_waddr)) ? 4'b0 : st_strb;
+    su_v = (do_st || (amo_go && amo_wr)) && cacheable(dmem_waddr) && st_strb != 4'd0;
     su_a = dmem_waddr;
-    if (amo_cand && !dh1) begin df1v = 1; df1a = lq_addr[lq_h]; end
+    if (amo_cand && (!dh1 || (WBC && !dh1w))) begin df1v = 1; df1a = lq_addr[lq_h]; end
+    else if (amo_go && amo_wr) begin df1v = 1; df1a = lq_addr[lq_h]; end
     else begin df1v = do_st; df1a = lq_addr[sidx]; end
     df1t = now + (l2_hit[2] ? L2_LAT : MEM_LAT);
     l2_qa = {df1a, pcf, lq_addr[li_e]};
@@ -735,7 +763,7 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
         if (lq_aop[lq_h]==5'b00010) begin resv_v <= 1; resv_a <= lq_addr[lq_h]; end
         else if (lq_aop[lq_h]==5'b00011) resv_v <= 0;
       end
-      if (snoop_we && snoop_addr[31:2]==resv_a[31:2] && !(amo_go && lq_aop[lq_h]==5'b00010)) resv_v <= 0;
+      if ((WBC ? (o_gm_v && o_gm_a[31:6]==resv_a[31:6]) : (snoop_we && snoop_addr[31:2]==resv_a[31:2])) && !(amo_go && lq_aop[lq_h]==5'b00010)) resv_v <= 0;
       for (int i=0;i<NQ;i++) begin
         if (wk(iq_p1[i])) iq_r1[i] <= 1;
         if (wk(iq_p2[i])) iq_r2[i] <= 1;
