@@ -5,6 +5,9 @@ on:
       design:
         description: "папка в flow/ (pipe, ooo4)"
         default: pipe
+      until:
+        description: "последний шаг: cts (без проводов) или finish"
+        default: finish
 jobs:
   orfs:
     runs-on: ubuntu-latest
@@ -33,11 +36,13 @@ jobs:
           source /OpenROAD-flow-scripts/env.sh && cd /OpenROAD-flow-scripts/flow
           REPO=$GITHUB_WORKSPACE make DESIGN_CONFIG=$GITHUB_WORKSPACE/flow/${{ inputs.design }}/config.mk cts
       - name: 5 разводка
+        if: inputs.until != 'cts'
         shell: bash
         run: |
           source /OpenROAD-flow-scripts/env.sh && cd /OpenROAD-flow-scripts/flow
           REPO=$GITHUB_WORKSPACE make DESIGN_CONFIG=$GITHUB_WORKSPACE/flow/${{ inputs.design }}/config.mk route
       - name: 6 финиш
+        if: inputs.until != 'cts'
         shell: bash
         run: |
           source /OpenROAD-flow-scripts/env.sh && cd /OpenROAD-flow-scripts/flow
@@ -50,7 +55,7 @@ jobs:
           cd /OpenROAD-flow-scripts/flow
           D=$(ls -d results/sky130hd/*/base | head -1)
           mkdir -p $GITHUB_WORKSPACE/layout-out
-          export ODB=$D/6_final.odb OUT=$GITHUB_WORKSPACE/layout-out QT_QPA_PLATFORM=offscreen
+          export ODB=$(ls $D/*.odb | sort | tail -1) OUT=$GITHUB_WORKSPACE/layout-out QT_QPA_PLATFORM=offscreen
           openroad -no_init -exit $GITHUB_WORKSPACE/flow/render.tcl || true
           cp -r reports logs $GITHUB_WORKSPACE/layout-out/ || true
           cp results/sky130hd/*/base/1_synth.v $GITHUB_WORKSPACE/layout-out/ 2>/dev/null || true
@@ -59,5 +64,5 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: layout-${{ inputs.design }}
+          name: layout-${{ inputs.design }}-${{ inputs.until }}
           path: layout-out
