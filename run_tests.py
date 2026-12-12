@@ -7,6 +7,7 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
 TOOLS = r"C:\Users\Admin\tools"
 VL_ROOT = os.path.join(TOOLS, r"osscad\oss-cad-suite\share\verilator")
 os.environ["VERILATOR_ROOT"] = VL_ROOT.replace("\\", "/")
+os.environ["PYTHON3"] = sys.executable.replace("\\", "/")  # python3 в PATH — заглушка Microsoft Store
 os.environ["PATH"] = os.pathsep.join([
     os.path.join(TOOLS, "shims"),
     os.path.join(TOOLS, r"mingw\mingw64\bin"),
@@ -50,14 +51,14 @@ def build_vl(rtl, defs):
     tag = "_".join([os.path.basename(f)[:-3] for f in rtl] + [d[2:].lower() for d in defs])
     mdir = os.path.join(BUILD, "vl", tag)
     exe = os.path.join(mdir, "Vsim.exe")
-    srcs = [os.path.join(ROOT, "tb", "tb.sv"), os.path.join(ROOT, "rtl", "cache.sv"), *rtl]
+    srcs = [os.path.join(ROOT, "tb", "tb.sv"), os.path.join(ROOT, "rtl", "cache.sv"), os.path.join(ROOT, "rtl", "div_iter.sv"), *rtl]
     if os.path.exists(exe) and os.path.getmtime(exe) > max(os.path.getmtime(f) for f in srcs):
         return exe
     r = sh(["verilator_bin", "--cc", "--exe", "--main", "--timing", "-Wno-fatal", "-Wno-lint", "-Wno-style",
             *defs, "--top-module", "tb", "-Mdir", mdir, "-o", "Vsim", *srcs])
     if r.returncode:
         raise RuntimeError(r.stderr[-3000:])
-    r = sh(["make", "-j2", "-C", mdir, "-f", "Vtb.mk", "OPT_GLOBAL=-O2", "OPT_FAST=-O2", "OPT_SLOW=-O1", "Vsim"])
+    r = sh(["make", "-j2", "-C", mdir, "-f", "Vtb.mk", "OPT_GLOBAL=-O2", "OPT_FAST=-O2", "OPT_SLOW=-O1", "PYTHON3=" + os.environ["PYTHON3"], "Vsim"])
     if r.returncode:
         raise RuntimeError((r.stdout + r.stderr)[-3000:])
     return exe
@@ -77,7 +78,7 @@ def build_sim(rtl):
     defs += [a for a in os.environ.get("SIMDEFS", "").split() if a]
     tag = "_".join([os.path.basename(f)[:-3] for f in rtl] + [d[2:].lower() for d in defs])
     out = os.path.join(BUILD, "sim_" + tag + "_" + str(os.getpid()) + ".vvp")
-    r = sh(["iverilog", "-g2012", *defs, "-o", out, os.path.join(ROOT, "tb", "tb.sv"), os.path.join(ROOT, "rtl", "cache.sv"), *rtl])
+    r = sh(["iverilog", "-g2012", *defs, "-o", out, os.path.join(ROOT, "tb", "tb.sv"), os.path.join(ROOT, "rtl", "cache.sv"), os.path.join(ROOT, "rtl", "div_iter.sv"), *rtl])
     errs = [l for l in r.stderr.splitlines() if "sorry: constant selects" not in l]
     if r.returncode:
         raise RuntimeError("\n".join(errs))

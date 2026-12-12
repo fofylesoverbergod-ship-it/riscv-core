@@ -34,7 +34,7 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
   localparam GH=14, PB=14, CB=12, BB=9;   // gshare 16K, бимодальный 4K, выбор 4K, BTB 512
 `endif
   localparam NCK=16, CW=4;
-  localparam MUL_LAT=3, DIV_LAT=20;
+  localparam MUL_LAT=3;   // деление — div_iter, 32 такта
   localparam L1_LAT=3, L2_LAT=15, MEM_LAT=180;
   localparam NWB = NA + 4;         // источников записи: ALU x NA, MUL, DIV, загрузка, атомарная
   localparam OP_LUI=7'b0110111, OP_AUIPC=7'b0010111, OP_JAL=7'b1101111, OP_JALR=7'b1100111,
@@ -109,21 +109,13 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
     endcase
   endfunction
 
+  // один умножитель 33x33: знаковые расширения по виду команды
   function automatic logic [31:0] md_f(input logic [2:0] f3, input logic [31:0] a, input logic [31:0] b);
-    logic signed [63:0] ss, su; logic [63:0] uu;
-    ss = $signed({{32{a[31]}},a}) * $signed({{32{b[31]}},b});
-    su = $signed({{32{a[31]}},a}) * $signed({32'd0,b});
-    uu = {32'd0,a} * {32'd0,b};
-    case (f3)
-      3'd0: return ss[31:0];
-      3'd1: return ss[63:32];
-      3'd2: return su[63:32];
-      3'd3: return uu[63:32];
-      3'd4: return (b==0) ? 32'hffffffff : (a==32'h80000000 && b==32'hffffffff) ? a : $unsigned($signed(a) / $signed(b));
-      3'd5: return (b==0) ? 32'hffffffff : a / b;
-      3'd6: return (b==0) ? a : (a==32'h80000000 && b==32'hffffffff) ? 32'd0 : $unsigned($signed(a) % $signed(b));
-      default: return (b==0) ? a : a % b;
-    endcase
+    logic signed [32:0] ma, mb; logic signed [65:0] p;
+    ma = {(f3==3'd1 || f3==3'd2) & a[31], a};
+    mb = {(f3==3'd1) & b[31], b};
+    p = ma * mb;
+    return f3==3'd0 ? p[31:0] : p[63:32];
   endfunction
 
   function automatic logic br_f(input logic [2:0] f3, input logic [31:0] a, input logic [31:0] b);
@@ -193,7 +185,7 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
   // MUL/DIV
   logic          m_v [0:MUL_LAT-1], m_we [0:MUL_LAT-1];
   logic [PW-1:0] m_pd [0:MUL_LAT-1]; logic [RW-1:0] m_rob [0:MUL_LAT-1]; logic [31:0] m_res [0:MUL_LAT-1];
-  logic          dv_busy, dv_we; logic [5:0] dv_cnt; logic [PW-1:0] dv_pd; logic [RW-1:0] dv_rob; logic [31:0] dv_res;
+  logic          dv_busy, dv_we, dv_ready; logic [PW-1:0] dv_pd; logic [RW-1:0] dv_rob; logic [31:0] dv_res;
   // атомарные
   logic        resv_v; logic [31:0] resv_a;
   logic [31:0] amo_new, amo_rd; logic amo_wr, amo_cand;
@@ -362,6 +354,8 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
     end
   end
   wire [31:0] md_res = md_f(iq_f3[im], prf[iq_p1[im]], prf[iq_p2[im]]);
+  wire dv_start = vm && iq_f3[im][2] && !(rec && age_of(iq_rob[im]) > rec_age);
+  div_iter divu(.clk(clk), .start(dv_start), .a(prf[iq_p1[im]]), .b(prf[iq_p2[im]]), .f3(iq_f3[im]), .ready(dv_ready), .res(dv_res));
 
   // раннее восстановление: старшее из ошибившихся ветвлений
   always_comb begin
@@ -508,7 +502,7 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
   always_comb begin
     for (int n=0;n<NA;n++) begin wv[n] = va[n] && iq_we[ia[n]]; wp[n] = iq_pd[ia[n]]; wd[n] = xr[n]; end
     wv[NA]   = m_v[MUL_LAT-1] && m_we[MUL_LAT-1]; wp[NA]   = m_pd[MUL_LAT-1]; wd[NA]   = m_res[MUL_LAT-1];
-    wv[NA+1] = dv_busy && dv_cnt==0 && dv_we;     wp[NA+1] = dv_pd;            wd[NA+1] = dv_res;
+    wv[NA+1] = dv_busy && dv_ready && dv_we;     wp[NA+1] = dv_pd;            wd[NA+1] = dv_res;
     wv[NA+2] = ld_v && lq_we[ld_e];               wp[NA+2] = lq_pd[ld_e];      wd[NA+2] = ld_val;
     wv[NA+3] = amo_go && lq_we[lq_h];             wp[NA+3] = lq_pd[lq_h];      wd[NA+3] = amo_rd;
   end
@@ -539,8 +533,7 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
         if (iq_br[ia[n]] || iq_jalr[ia[n]]) ck_v[iq_ck[ia[n]]] <= 0;
       end
       if (m_v[MUL_LAT-1]) rb_done[m_rob[MUL_LAT-1]] <= 1;
-      if (dv_busy && dv_cnt==0) begin rb_done[dv_rob] <= 1; dv_busy <= 0; end
-      else if (dv_busy) dv_cnt <= dv_cnt - 1'b1;
+      if (dv_busy && dv_ready) begin rb_done[dv_rob] <= 1; dv_busy <= 0; end
       if (li_v) begin lq_iss[li_e] <= 1; lq_rdy[li_e] <= li_rdy; end
       if (ld_v) begin rb_done[lq_rob[ld_e]] <= 1; lq_done[ld_e] <= 1; end
       if (amo_go) begin
@@ -558,7 +551,7 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
       if (vm && !(rec && age_of(iq_rob[im]) > rec_age)) begin
         iq_v[im] <= 0;
         if (!iq_f3[im][2]) begin m_v[0] <= 1; m_we[0] <= iq_we[im]; m_pd[0] <= iq_pd[im]; m_rob[0] <= iq_rob[im]; m_res[0] <= md_res; end
-        else begin dv_busy <= 1; dv_cnt <= DIV_LAT-1; dv_we <= iq_we[im]; dv_pd <= iq_pd[im]; dv_rob <= iq_rob[im]; dv_res <= md_res; end
+        else begin dv_busy <= 1; dv_we <= iq_we[im]; dv_pd <= iq_pd[im]; dv_rob <= iq_rob[im]; end
       end
       for (int n=0;n<NG;n++) if (vg[n]) begin
         iq_v[ig[n]] <= 0;

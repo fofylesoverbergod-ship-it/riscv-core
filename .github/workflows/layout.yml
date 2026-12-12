@@ -12,14 +12,36 @@ jobs:
     container: openroad/orfs:latest
     steps:
       - uses: actions/checkout@v4
-      - name: RTL -> GDS (OpenROAD-flow-scripts, sky130hd)
+      - name: 1 синтез
         shell: bash
         run: |
-          export REPO=$GITHUB_WORKSPACE
-          source /OpenROAD-flow-scripts/env.sh
-          cd /OpenROAD-flow-scripts/flow
-          nproc; free -g
-          make DESIGN_CONFIG=$REPO/flow/${{ inputs.design }}/config.mk
+          source /OpenROAD-flow-scripts/env.sh && cd /OpenROAD-flow-scripts/flow
+          REPO=$GITHUB_WORKSPACE make DESIGN_CONFIG=$GITHUB_WORKSPACE/flow/${{ inputs.design }}/config.mk synth
+      - name: 2 план кристалла
+        shell: bash
+        run: |
+          source /OpenROAD-flow-scripts/env.sh && cd /OpenROAD-flow-scripts/flow
+          REPO=$GITHUB_WORKSPACE make DESIGN_CONFIG=$GITHUB_WORKSPACE/flow/${{ inputs.design }}/config.mk floorplan
+      - name: 3 размещение
+        shell: bash
+        run: |
+          source /OpenROAD-flow-scripts/env.sh && cd /OpenROAD-flow-scripts/flow
+          REPO=$GITHUB_WORKSPACE make DESIGN_CONFIG=$GITHUB_WORKSPACE/flow/${{ inputs.design }}/config.mk place
+      - name: 4 тактовое дерево
+        shell: bash
+        run: |
+          source /OpenROAD-flow-scripts/env.sh && cd /OpenROAD-flow-scripts/flow
+          REPO=$GITHUB_WORKSPACE make DESIGN_CONFIG=$GITHUB_WORKSPACE/flow/${{ inputs.design }}/config.mk cts
+      - name: 5 разводка
+        shell: bash
+        run: |
+          source /OpenROAD-flow-scripts/env.sh && cd /OpenROAD-flow-scripts/flow
+          REPO=$GITHUB_WORKSPACE make DESIGN_CONFIG=$GITHUB_WORKSPACE/flow/${{ inputs.design }}/config.mk route
+      - name: 6 финиш
+        shell: bash
+        run: |
+          source /OpenROAD-flow-scripts/env.sh && cd /OpenROAD-flow-scripts/flow
+          REPO=$GITHUB_WORKSPACE make DESIGN_CONFIG=$GITHUB_WORKSPACE/flow/${{ inputs.design }}/config.mk finish
       - name: Картинки
         if: always()
         shell: bash
@@ -31,6 +53,7 @@ jobs:
           export ODB=$D/6_final.odb OUT=$GITHUB_WORKSPACE/layout-out QT_QPA_PLATFORM=offscreen
           openroad -no_init -exit $GITHUB_WORKSPACE/flow/render.tcl || true
           cp -r reports logs $GITHUB_WORKSPACE/layout-out/ || true
+          cp results/sky130hd/*/base/1_synth.v $GITHUB_WORKSPACE/layout-out/ 2>/dev/null || true
           cp $D/6_final.gds $D/6_final.v $GITHUB_WORKSPACE/layout-out/ 2>/dev/null || true
           ls -la $GITHUB_WORKSPACE/layout-out
       - uses: actions/upload-artifact@v4

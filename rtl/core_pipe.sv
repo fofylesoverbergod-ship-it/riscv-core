@@ -119,23 +119,15 @@ module core_pipe #(parameter RESET_PC = 32'h0) (
     default:alu = opa & opb;
   endcase
 
-  // M-расширение (пока комбинационное; в OoO-ядре будет многотактным блоком)
-  wire signed [63:0] mss = $signed({{32{fa[31]}},fa}) * $signed({{32{fb[31]}},fb});
-  wire        [63:0] muu = {32'd0,fa} * {32'd0,fb};
-  wire signed [63:0] msu = $signed({{32{fa[31]}},fa}) * $signed({32'd0,fb});
-  logic [31:0] mdr;
-  always_comb begin
-    case (dx_f3)
-      3'd0: mdr = mss[31:0];
-      3'd1: mdr = mss[63:32];
-      3'd2: mdr = msu[63:32];
-      3'd3: mdr = muu[63:32];
-      3'd4: mdr = (fb==0) ? 32'hffffffff : (fa==32'h80000000 && fb==32'hffffffff) ? fa : $unsigned($signed(fa) / $signed(fb));
-      3'd5: mdr = (fb==0) ? 32'hffffffff : fa / fb;
-      3'd6: mdr = (fb==0) ? fa : (fa==32'h80000000 && fb==32'hffffffff) ? 32'd0 : $unsigned($signed(fa) % $signed(fb));
-      default: mdr = (fb==0) ? fa : fa % fb;
-    endcase
-  end
+  // M-расширение: один умножитель 33x33 за такт, деление — итеративный делитель (32 такта, конвейер стоит)
+  wire signed [32:0] ma = {(dx_f3==3'd1 || dx_f3==3'd2) & fa[31], fa};
+  wire signed [32:0] mb = {(dx_f3==3'd1) & fb[31], fb};
+  wire signed [65:0] mp = ma * mb;
+  wire is_div = dx_v && dx_md && dx_f3[2];
+  logic dv_run, dv_ready; logic [31:0] dv_res;
+  div_iter divu(.clk(clk), .start(is_div && !dv_run), .a(fa), .b(fb), .f3(dx_f3), .ready(dv_ready), .res(dv_res));
+  wire div_stall = is_div && !(dv_run && dv_ready);
+  wire [31:0] mdr = dx_f3[2] ? dv_res : dx_f3==3'd0 ? mp[31:0] : mp[63:32];
 
   logic take;
   always_comb case (dx_f3)
@@ -179,7 +171,7 @@ module core_pipe #(parameter RESET_PC = 32'h0) (
   integer i;
   always_ff @(posedge clk) begin
     if (rst) begin
-      pc <= RESET_PC; fd_v <= 0; dx_v <= 0; xm_v <= 0; mw_v <= 0;
+      pc <= RESET_PC; fd_v <= 0; dx_v <= 0; xm_v <= 0; mw_v <= 0; dv_run <= 0;
       for (i=0;i<32;i=i+1) rf[i] <= 32'd0;
     end else begin
       // WB
@@ -188,11 +180,14 @@ module core_pipe #(parameter RESET_PC = 32'h0) (
       mw_v <= xm_v; mw_we <= xm_we; mw_rd <= xm_rd; mw_pc <= xm_pc;
       mw_res <= xm_ld ? ldv : xm_res;
       // EX -> MEM
-      xm_v <= dx_v; xm_we <= dx_we; xm_ld <= dx_ld; xm_st <= dx_st; xm_rd <= dx_rd;
+      if (is_div && !dv_run) dv_run <= 1'b1; else if (is_div && dv_ready) dv_run <= 1'b0;
+      xm_v <= dx_v && !div_stall; xm_we <= dx_we; xm_ld <= dx_ld; xm_st <= dx_st; xm_rd <= dx_rd;
       xm_f3 <= dx_f3; xm_res <= xres; xm_sd <= fb; xm_pc <= dx_pc;
       // фронт
       if (redirect) begin
         pc <= target; fd_v <= 0; dx_v <= 0;
+      end else if (div_stall) begin
+        // ждём делитель: фронт и EX стоят
       end else if (load_use) begin
         dx_v <= 0;
       end else begin
