@@ -1,0 +1,35 @@
+name: render
+# Картинки по сохранённому состоянию любой стадии цепочки layout-big
+on:
+  workflow_dispatch:
+    inputs:
+      run_id: { description: "номер запуска layout-big" }
+      stage: { description: "state-place / state-grt / state-route", default: state-place }
+permissions:
+  actions: read
+  contents: read
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    container: openroad/orfs:latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: "${{ inputs.stage }}", run-id: "${{ inputs.run_id }}", github-token: "${{ github.token }}" }
+      - name: картинки
+        shell: bash
+        run: |
+          source /OpenROAD-flow-scripts/env.sh && cd /OpenROAD-flow-scripts/flow && tar xzf $GITHUB_WORKSPACE/state.tgz
+          D=$(ls -d results/sky130hd/*/base | head -1); ls $D
+          mkdir -p $GITHUB_WORKSPACE/out
+          export ODB=$(ls $D/*.odb | sort | tail -1) OUT=$GITHUB_WORKSPACE/out QT_QPA_PLATFORM=offscreen
+          echo "ODB=$ODB"
+          openroad -no_init -exit $GITHUB_WORKSPACE/flow/dump_cells.tcl || true
+          gzip -9 $GITHUB_WORKSPACE/out/cells.tsv || true
+          openroad -no_init -exit $GITHUB_WORKSPACE/flow/render.tcl || true
+          cp -r reports $GITHUB_WORKSPACE/out/ || true
+          cp logs/sky130hd/*/base/*.log $GITHUB_WORKSPACE/out/ 2>/dev/null || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: render-out, path: out }
