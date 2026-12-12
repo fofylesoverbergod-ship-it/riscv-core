@@ -10,11 +10,15 @@ module tb;
   logic [31:0] mem [0:MEMW-1];
   longint cyc = 0;
 
+// CLINT: 0x10000020/24 — mtime (= такты), 0x10000030+8*hart — mtimecmp (младшее/старшее слово)
+  localparam MTIME = 32'h10000020, MTCMP = 32'h10000030;
 `ifdef W4
   `define CORE core_ooo4
+  `define IRQ(c) , .irq_timer(mtip[c]), .irq_soft(1'b0)
   `define IMEM(a) {mem[a[19:2]+18'd3], mem[a[19:2]+18'd2], mem[a[19:2]+18'd1], mem[a[19:2]]}
 `else
   `define CORE core_ooo
+  `define IRQ(c)
   `define IMEM(a) {mem[a[19:2]+18'd1], mem[a[19:2]]}
 `endif
 `ifdef DUO
@@ -27,9 +31,23 @@ module tb;
   logic [NC*96-1:0] l2qa; logic [NC*3-1:0] l2qv, l2h; logic [31:0] dmiss [0:NC-1], imiss [0:NC-1];
   l2_shared #(.NP(NC*3)) l2(.clk(clk), .rst(rst), .qa(l2qa), .qv(l2qv), .hit(l2h));
   // чтение данных — прямое выражение, чтобы симулятор видел изменения памяти
-  wire [31:0] rd0 = (ra[0] == CYCLE) ? cyc[31:0] : mem[ra[0][19:2]];
+  logic [63:0] mtcmp [0:1] = '{64'hFFFFFFFF_FFFFFFFF, 64'hFFFFFFFF_FFFFFFFF};
+  logic mtip [0:1];
+  always_comb for (int c=0;c<2;c++) mtip[c] = cyc >= longint'(mtcmp[c]);
+  function automatic logic [31:0] rdmux(input logic [31:0] a);
+    case (a)
+      CYCLE, MTIME: return cyc[31:0];
+      MTIME + 4:    return cyc[63:32];
+      MTCMP:        return mtcmp[0][31:0];
+      MTCMP + 4:    return mtcmp[0][63:32];
+      MTCMP + 8:    return mtcmp[1][31:0];
+      MTCMP + 12:   return mtcmp[1][63:32];
+      default:      return mem[a[19:2]];
+    endcase
+  endfunction
+  wire [31:0] rd0 = rdmux(ra[0]);
 `ifdef DUO
-  wire [31:0] rd1 = (ra[1] == CYCLE) ? cyc[31:0] : mem[ra[1][19:2]];
+  wire [31:0] rd1 = rdmux(ra[1]);
 `endif
 
 `ifdef DUO
@@ -37,16 +55,16 @@ module tb;
   `CORE #(.HARTID(0)) c0(.clk(clk), .rst(rst), .imem_addr(ia[0]), .imem_rdata(`IMEM(ia[0])),
     .dmem_raddr(ra[0]), .dmem_rdata(rd0), .dmem_waddr(wa[0]), .dmem_wdata(wd[0]), .dmem_wstrb(ws[0]),
     .retire_cnt(rc[0]), .snoop_we(ws[1]!=0), .snoop_addr(wa[1]), .amo_block(1'b0), .amo_go(ago[0]),
-    .l2_qa(l2qa[95:0]), .l2_qv(l2qv[2:0]), .l2_hit(l2h[2:0]), .stat_dmiss(dmiss[0]), .stat_imiss(imiss[0]));
+    .l2_qa(l2qa[95:0]), .l2_qv(l2qv[2:0]), .l2_hit(l2h[2:0]), .stat_dmiss(dmiss[0]), .stat_imiss(imiss[0]) `IRQ(0));
   `CORE #(.HARTID(1)) c1(.clk(clk), .rst(rst), .imem_addr(ia[1]), .imem_rdata(`IMEM(ia[1])),
     .dmem_raddr(ra[1]), .dmem_rdata(rd1), .dmem_waddr(wa[1]), .dmem_wdata(wd[1]), .dmem_wstrb(ws[1]),
     .retire_cnt(rc[1]), .snoop_we(ws[0]!=0), .snoop_addr(wa[0]), .amo_block(ws[0]!=0), .amo_go(ago[1]),
-    .l2_qa(l2qa[191:96]), .l2_qv(l2qv[5:3]), .l2_hit(l2h[5:3]), .stat_dmiss(dmiss[1]), .stat_imiss(imiss[1]));
+    .l2_qa(l2qa[191:96]), .l2_qv(l2qv[5:3]), .l2_hit(l2h[5:3]), .stat_dmiss(dmiss[1]), .stat_imiss(imiss[1]) `IRQ(1));
 `elsif OOO
   `CORE c0(.clk(clk), .rst(rst), .imem_addr(ia[0]), .imem_rdata(`IMEM(ia[0])),
     .dmem_raddr(ra[0]), .dmem_rdata(rd0), .dmem_waddr(wa[0]), .dmem_wdata(wd[0]), .dmem_wstrb(ws[0]),
     .retire_cnt(rc[0]), .snoop_we(1'b0), .snoop_addr(32'd0), .amo_block(1'b0), .amo_go(ago[0]),
-    .l2_qa(l2qa[95:0]), .l2_qv(l2qv[2:0]), .l2_hit(l2h[2:0]), .stat_dmiss(dmiss[0]), .stat_imiss(imiss[0]));
+    .l2_qa(l2qa[95:0]), .l2_qv(l2qv[2:0]), .l2_hit(l2h[2:0]), .stat_dmiss(dmiss[0]), .stat_imiss(imiss[0]) `IRQ(0));
 `else
   logic ret, re_; logic [31:0] rpc, da;
   core_pipe c0(.clk(clk), .rst(rst), .imem_addr(ia[0]), .imem_rdata(mem[ia[0][19:2]]),
@@ -80,6 +98,8 @@ module tb;
           $finish;
         end else if (wa[c] == PUTC) begin
           $write("%c", wd[c][7:0]);
+        end else if (wa[c] >= MTCMP && wa[c] < MTCMP + 16) begin
+          if (wa[c][2]) mtcmp[wa[c][3]][63:32] <= wd[c]; else mtcmp[wa[c][3]][31:0] <= wd[c];
         end else if (wa[c] == PUTC + 32'd8) begin
           if (n1 < 8192) begin b1[n1] = wd[c][7:0]; n1++; end
         end else begin

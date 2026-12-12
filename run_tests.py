@@ -17,7 +17,8 @@ os.environ["PATH"] = os.pathsep.join([
     os.environ["PATH"]])
 ISA = os.path.join(ROOT, "third_party", "riscv-tests-isa")
 BUILD = os.path.join(ROOT, "build")
-SKIP = {"ma_data"}  # невыровненный доступ — не поддерживаем (по спецификации допустимо ловушкой)
+SKIP = {"ma_data",   # невыровненный доступ — не поддерживаем (по спецификации допустимо ловушкой)
+        "pmpaddr"}   # PMP нет (0 областей — допустимо), тест требует хотя бы одну
 
 def sh(cmd):
     return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
@@ -29,11 +30,11 @@ def to_hex(binf, hexf):
         for i in range(0, len(data), 4):
             f.write("%08x\n" % struct.unpack_from("<I", data, i)[0])
 
-def build_prog(src, name, extra=()):
+def build_prog(src, name, extra=(), env="env"):
     elf = os.path.join(BUILD, name + ".elf")
     r = sh(["riscv-none-elf-gcc", "-march=rv32ima_zicsr_zifencei", "-mabi=ilp32", "-static",
             "-nostdlib", "-nostartfiles", "-T", os.path.join(ROOT, "env", "link.ld"),
-            "-I", os.path.join(ROOT, "env"), "-I", os.path.join(ISA, "macros", "scalar"),
+            "-I", os.path.join(ROOT, env), "-I", os.path.join(ISA, "macros", "scalar"),
             *extra, src, "-o", elf])
     if r.returncode:
         raise RuntimeError(r.stderr[-2000:])
@@ -93,14 +94,15 @@ def main():
     rtl = sys.argv[1:] or [os.path.join(ROOT, "rtl", "core_pipe.sv")]
     sim = build_sim(rtl)
     tests = sorted(glob.glob(os.path.join(ISA, "rv32ui", "*.S"))) + sorted(glob.glob(os.path.join(ISA, "rv32um", "*.S"))) + \
-        (sorted(glob.glob(os.path.join(ISA, "rv32ua", "*.S"))) if "-DOOO" in defs_for(rtl) else [])
+        (sorted(glob.glob(os.path.join(ISA, "rv32ua", "*.S"))) if "-DOOO" in defs_for(rtl) else []) + \
+        (sorted(glob.glob(os.path.join(ISA, "rv32mi", "*.S"))) if "-DW4" in defs_for(rtl) else [])
     ok = bad = 0
     for t in tests:
         name = os.path.basename(os.path.dirname(t)) + "-" + os.path.basename(t)[:-2]
         if os.path.basename(t)[:-2] in SKIP:
             continue
         try:
-            hexf = build_prog(t, name)
+            hexf = build_prog(t, name, env=os.path.join("env", "mi") if "rv32mi" in t else "env")
         except RuntimeError as e:
             print(f"{name:22} BUILD ERROR\n{e}"); bad += 1; continue
         r = run_sim(sim, hexf, 200000)

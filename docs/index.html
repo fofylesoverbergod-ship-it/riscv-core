@@ -60,7 +60,7 @@ ul{padding-inline-start:1.2em;margin:8px 0}li{margin:6px 0;max-width:70ch}
 <div class="figs">
  <div class="fig hot"><b>7,80</b><span>CoreMark/МГц на ядро, оба ядра работают одновременно</span></div>
  <div class="fig"><b>2,26</b><span>команды за такт (IPC) на CoreMark, одно ядро</span></div>
- <div class="fig"><b>60 / 60</b><span>официальных тестов RISC-V пройдено</span></div>
+ <div class="fig"><b>75 / 75</b><span>официальных тестов RISC-V, включая машинный режим</span></div>
  <div class="fig"><b>4</b><span>команды за такт: выборка, декодирование и отставка, как у Core 2</span></div>
 </div>
 
@@ -120,7 +120,7 @@ ul{padding-inline-start:1.2em;margin:8px 0}li{margin:6px 0;max-width:70ch}
   <text x="550" y="268" font-weight="600" font-size="15">LSQ 32</text><text x="550" y="288">загрузки и сохранения</text>
   <text x="735" y="94" font-weight="600">3 × ALU + переходы</text><text x="735" y="112">1 такт</text>
   <text x="735" y="156" font-weight="600">2 × AGU</text><text x="735" y="174">адреса памяти</text>
-  <text x="735" y="218" font-weight="600">MUL / DIV</text><text x="735" y="236">3 такта / 20 тактов</text>
+  <text x="735" y="218" font-weight="600">MUL / DIV</text><text x="735" y="236">3 такта / 32 такта</text>
   <text x="735" y="280" font-weight="600">Загрузка из L1</text><text x="735" y="298">загрузка за 3 такта,</text><text x="735" y="314">пересылка из сохранений</text>
   <text x="890" y="186" font-weight="600" font-size="15">Регистры</text><text x="890" y="206">128 физ.</text>
   <text x="1012" y="170" font-weight="600" font-size="15">Отставка</text><text x="1012" y="194">4 команды/такт</text><text x="1012" y="214">сохранения</text><text x="1012" y="232">пишут в память</text>
@@ -264,7 +264,7 @@ document.getElementById('emb').innerHTML=[
 <h2 id="check">Как проверено</h2>
 <div class="cols">
  <ul>
-  <li><b>60 официальных тестов RISC-V</b> (rv32ui, rv32um, rv32ua) проходят и на простом конвейере, и на внеочерёдном ядре.</li>
+  <li><b>75 официальных тестов RISC-V</b> (rv32ui, rv32um, rv32ua и 15 тестов машинного режима rv32mi: регистры управления, ловушки, невыровненные адреса, ecall/ebreak/mret, счётчики) проходят на ядре шириной 4; простой конвейер проходит 50 (rv32ui, rv32um). Свой тест прерывания по таймеру: 5 прерываний посреди вычисления, которое проверяет само себя.</li>
   <li><b>CoreMark сам проверяет результат:</b> контрольные суммы list 0xe714, matrix 0x1fd7, state 0x8e3a совпадают с эталоном на обоих ядрах.</li>
   <li><b>Тест двух ядер:</b> общий атомарный счётчик, спинлок на LR/SC, передача сообщения через fence.</li>
  </ul>
