@@ -1,0 +1,266 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Duo-RV: схема процессора</title>
+<meta name="claude:search" content="Printable technical sheet of a hobby dual-core out-of-order RISC-V processor written in SystemVerilog: block diagrams of the chip (two cores, private L1 caches, shared L2, snooping) and of one core's pipeline (branch prediction, rename with checkpoints, ROB, issue queue, load/store queue, execution ports, commit), CoreMark per MHz results at each design step, a side-by-side comparison with Intel Core 2 Duo, how it was verified and its honest limits.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Sofia+Sans+Condensed:wght@800&family=Instrument+Sans:wght@400;600&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#ffffff,#120d0b);--ink:light-dark(#111111,#f1ece9);--mute:light-dark(#5b5550,#b4aaa4);--line:light-dark(#d9d4cf,#3a302c);--acc:light-dark(#e8400f,#ff6a3d);--soft:light-dark(#fff1ec,#2a1712)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 "Instrument Sans",system-ui,sans-serif;overflow-x:clip}
+main{max-width:1240px;margin:0 auto;padding:32px 20px 64px}
+h1,h2{font-family:"Sofia Sans Condensed","Arial Narrow",sans-serif;font-weight:800;line-height:1.05;margin:0}
+h1{font-size:clamp(34px,5.4vw,52px);max-width:18ch}
+h2{font-size:clamp(26px,3.4vw,34px);margin:56px 0 14px}
+p{max-width:70ch;margin:10px 0}
+.lede{font-size:18px;color:var(--mute);max-width:62ch;margin-top:14px}
+.scroll{display:flex;gap:18px;overflow-x:auto;padding:14px 0;border-bottom:1px solid var(--line);margin-bottom:8px}
+.scroll a{flex:none;color:var(--ink);text-decoration:none;font-weight:600;font-size:15px;padding:10px 0}
+.scroll a:hover{color:var(--acc)}
+figure{margin:24px 0 0;padding:0}
+svg{display:block;width:100%;height:auto;color:var(--ink)}
+figcaption{font-size:14px;color:var(--mute);margin-top:10px;max-width:80ch}
+.figs{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,180px),1fr));gap:2px;margin-top:28px;background:var(--line);border:2px solid var(--line)}
+.fig{background:var(--bg);padding:16px}
+.fig b{display:block;font:800 clamp(30px,4vw,44px)/1 "Sofia Sans Condensed",sans-serif}
+.fig.hot b{color:var(--acc)}
+.fig span{font-size:14px;color:var(--mute)}
+.bars{display:grid;gap:10px;margin-top:8px}
+.bar{display:grid;grid-template-columns:minmax(0,15em) minmax(0,1fr);gap:12px;align-items:center}
+.bar .t{font-size:15px}
+.bar .w{background:var(--soft);height:34px;position:relative}
+.bar .f{background:var(--ink);height:100%;display:flex;align-items:center;justify-content:flex-end;padding-right:10px;color:var(--bg);font-weight:600;font-size:15px;white-space:nowrap}
+.bar.hot .f{background:var(--acc);color:#fff}
+@media(max-width:600px){.bar{grid-template-columns:1fr}.bar .t{font-size:14px}}
+table{border-collapse:collapse;width:100%;font-size:15px}
+th,td{text-align:start;padding:9px 10px;border-bottom:1px solid var(--line);vertical-align:top}
+th{font-weight:600;color:var(--mute)}
+td.us{font-weight:600}
+.cols{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,340px),1fr));gap:28px}
+ul{padding-inline-start:1.2em;margin:8px 0}li{margin:6px 0;max-width:70ch}
+.note{border-inline-start:4px solid var(--acc);padding:8px 14px;background:var(--soft);margin-top:18px}
+@media(max-width:600px){table{font-size:13px}.stack thead{display:none}.stack tr{display:grid;padding-block:10px}.stack td{display:flow-root;border:0;padding:3px 0;padding-inline-start:8em;text-align:start}.stack td::before{content:attr(data-l);float:inline-start;width:7.5em;margin-inline-start:-8em;white-space:normal;color:var(--mute)}.stack td:empty{display:none}}
+@media print{.scroll{display:none}main{padding:0}h2{break-after:avoid}figure,table,.figs{break-inside:avoid}body{font-size:12pt}}
+</style>
+<script>new MutationObserver(()=>{for(const c of document.querySelectorAll('.stack td:not([data-l])')){let i=0,p=c;while(p=p.previousElementSibling)i+=p.colSpan;c.dataset.l=c.closest('table').rows[0].cells[i]?.textContent||''}}).observe(document,{childList:true,subtree:true})</script>
+</head>
+<body>
+<main>
+<h1>Duo-RV: два внеочерёдных ядра RISC-V шириной 4 — 6,80 CoreMark на МГц на ядро</h1>
+<p class="lede">Процессор, написанный за одну ночь на SystemVerilog и проверенный в симуляции. По устройству он повторяет идеи Core 2 Duo: внеочерёдное исполнение, предсказание переходов, свои кэши L1 у каждого ядра и общий L2. Система команд — RISC-V, не x86. В кремнии его пока нет.</p>
+
+<nav class="scroll" aria-label="Разделы">
+ <a href="#chip">Кристалл</a><a href="#core">Ядро</a><a href="#steps">Рост скорости</a><a href="#vs">Сравнение с Core 2</a><a href="#die">Почему не как на фото</a><a href="#check">Проверка</a><a href="#limits">Ограничения</a>
+</nav>
+
+<div class="figs">
+ <div class="fig hot"><b>6,80</b><span>CoreMark/МГц на ядро, оба ядра работают одновременно</span></div>
+ <div class="fig"><b>1,97</b><span>команды за такт (IPC) на CoreMark, одно ядро</span></div>
+ <div class="fig"><b>60 / 60</b><span>официальных тестов RISC-V пройдено</span></div>
+ <div class="fig"><b>4</b><span>команды за такт: выборка, декодирование и отставка, как у Core 2</span></div>
+</div>
+
+<h2 id="chip">Кристалл: два ядра делят L2 и следят за записями друг друга</h2>
+<figure>
+<svg viewBox="0 0 1000 360" role="img" aria-label="Два ядра, у каждого свои кэши L1 команд и данных; оба ходят в общий L2, L2 — в память; запись одного ядра инвалидирует строку в L1 данных другого">
+ <defs><marker id="a1" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+ <marker id="a1h" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#e8400f"/></marker></defs>
+ <g fill="none" stroke="currentColor" stroke-width="2">
+  <rect x="40" y="20" width="320" height="190"/><rect x="640" y="20" width="320" height="190"/>
+  <rect x="60" y="140" width="130" height="52"/><rect x="210" y="140" width="130" height="52"/>
+  <rect x="660" y="140" width="130" height="52"/><rect x="810" y="140" width="130" height="52"/>
+  <rect x="380" y="240" width="240" height="56"/><rect x="380" y="316" width="240" height="40"/>
+ </g>
+ <g fill="currentColor" font-size="15" text-anchor="middle">
+  <text x="200" y="52" font-weight="600" font-size="18">Ядро 0</text><text x="200" y="76">внеочерёдное, 4 команды/такт</text><text x="200" y="98">гибридный предсказатель · ROB 96</text>
+  <text x="800" y="52" font-weight="600" font-size="18">Ядро 1</text><text x="800" y="76">такое же, свой номер hart</text><text x="800" y="98">LR/SC и AMO для синхронизации</text>
+  <text x="125" y="164" font-weight="600">L1 команд</text><text x="125" y="183" font-size="13">32 КБ · 8 путей</text>
+  <text x="275" y="164" font-weight="600">L1 данных</text><text x="275" y="183" font-size="13">32 КБ · 3 такта</text>
+  <text x="725" y="164" font-weight="600">L1 команд</text><text x="725" y="183" font-size="13">32 КБ · 8 путей</text>
+  <text x="875" y="164" font-weight="600">L1 данных</text><text x="875" y="183" font-size="13">32 КБ · 3 такта</text>
+  <text x="500" y="264" font-weight="600">Общий L2</text><text x="500" y="284" font-size="13">15 тактов</text>
+  <text x="500" y="341" font-weight="600">Память · 180 тактов</text>
+ </g>
+ <g fill="none" stroke="currentColor" stroke-width="1.6" marker-end="url(#a1)">
+  <path d="M125 192 V268 H378"/><path d="M275 192 V250 H378"/>
+  <path d="M725 192 V268 H622"/><path d="M875 192 V250 H622"/>
+  <path d="M500 296 V314"/>
+ </g>
+ <g fill="currentColor" font-size="13" text-anchor="middle"><text x="300" y="240">промах</text><text x="700" y="240">промах</text></g>
+ <path d="M342 160 C 480 110, 520 110, 808 160" fill="none" stroke="#e8400f" stroke-width="2" stroke-dasharray="7 5" marker-end="url(#a1h)" marker-start="url(#a1h)"/>
+ <text x="500" y="112" text-anchor="middle" font-size="14" fill="#e8400f" font-weight="600">запись одного ядра выкидывает строку у другого</text>
+</svg>
+<figcaption>Как в Core 2 Duo, у каждого ядра свои L1, а L2 общий. Если ядро 1 читает код, который ядро 0 уже подтянуло, оно берёт его из L2 за 15 тактов, а не из памяти за 180. Поэтому в паре каждое ядро даже чуть быстрее, чем одно.</figcaption>
+</figure>
+
+<h2 id="core">Одно ядро: команды идут по порядку, исполняются вразнобой, отставляются снова по порядку</h2>
+<figure>
+<svg viewBox="0 0 1080 430" role="img" aria-label="Конвейер одного ядра: выборка с предсказанием, очередь, декодирование и переименование, окно из ROB, станции резервирования и очереди памяти, четыре порта исполнения, регистровый файл, отставка; ошибка предсказания возвращает выборку назад за один такт">
+ <defs><marker id="a2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
+ <marker id="a2h" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0L10 5L0 10z" fill="#e8400f"/></marker></defs>
+ <g fill="none" stroke="currentColor" stroke-width="2">
+  <rect x="10" y="120" width="150" height="150"/>
+  <rect x="185" y="160" width="80" height="70"/>
+  <rect x="290" y="120" width="160" height="150"/>
+  <rect x="475" y="80" width="150" height="70"/><rect x="475" y="160" width="150" height="70"/><rect x="475" y="240" width="150" height="70"/>
+  <rect x="650" y="70" width="170" height="52"/><rect x="650" y="132" width="170" height="52"/><rect x="650" y="194" width="170" height="52"/><rect x="650" y="256" width="170" height="64"/>
+  <rect x="845" y="120" width="90" height="150"/>
+  <rect x="955" y="120" width="115" height="150"/>
+ </g>
+ <g fill="currentColor" text-anchor="middle" font-size="13">
+  <text x="85" y="146" font-weight="600" font-size="15">Выборка</text><text x="85" y="170">BTB 512</text><text x="85" y="190">гибрид 16K+4K</text><text x="85" y="210">стек возвратов 8</text><text x="85" y="230">L1 команд</text><text x="85" y="252">4 команды/такт</text>
+  <text x="225" y="190" font-weight="600" font-size="15">Очередь</text><text x="225" y="210">16</text>
+  <text x="370" y="146" font-weight="600" font-size="15">Декод и</text><text x="370" y="166" font-weight="600" font-size="15">переименование</text><text x="370" y="192">RAT 32 → 128</text><text x="370" y="212">16 снимков RAT</text><text x="370" y="232">свободные регистры</text><text x="370" y="252">4 команды/такт</text>
+  <text x="550" y="108" font-weight="600" font-size="15">ROB 96</text><text x="550" y="128">порядок программы</text>
+  <text x="550" y="188" font-weight="600" font-size="15">IQ 32</text><text x="550" y="208">ждут операнды</text>
+  <text x="550" y="268" font-weight="600" font-size="15">LSQ 32</text><text x="550" y="288">загрузки и сохранения</text>
+  <text x="735" y="94" font-weight="600">3 × ALU + переходы</text><text x="735" y="112">1 такт</text>
+  <text x="735" y="156" font-weight="600">2 × AGU</text><text x="735" y="174">адреса памяти</text>
+  <text x="735" y="218" font-weight="600">MUL / DIV</text><text x="735" y="236">3 такта / 20 тактов</text>
+  <text x="735" y="280" font-weight="600">Загрузка из L1</text><text x="735" y="298">загрузка за 3 такта,</text><text x="735" y="314">пересылка из сохранений</text>
+  <text x="890" y="186" font-weight="600" font-size="15">Регистры</text><text x="890" y="206">128 физ.</text>
+  <text x="1012" y="170" font-weight="600" font-size="15">Отставка</text><text x="1012" y="194">4 команды/такт</text><text x="1012" y="214">сохранения</text><text x="1012" y="232">пишут в память</text>
+ </g>
+ <g fill="none" stroke="currentColor" stroke-width="1.6" marker-end="url(#a2)">
+  <path d="M160 195 H183"/><path d="M265 195 H288"/>
+  <path d="M450 160 H462 V115 H473"/><path d="M450 195 H473"/><path d="M450 240 H462 V275 H473"/>
+  <path d="M625 195 H637 V96 H648"/><path d="M637 158 H648"/><path d="M637 220 H648"/><path d="M625 275 H648"/>
+  <path d="M820 195 H843"/><path d="M625 115 H938 V118" /><path d="M935 195 H953"/>
+ </g>
+ <path d="M890 270 V360 H550 V232" fill="none" stroke="currentColor" stroke-width="1.6" stroke-dasharray="5 4" marker-end="url(#a2)"/>
+ <text x="720" y="352" text-anchor="middle" font-size="13" fill="currentColor">результат будит зависимые команды</text>
+ <text x="780" y="58" text-anchor="middle" font-size="13" fill="currentColor">готово → ROB</text>
+ <path d="M735 70 V20 H85 V118" fill="none" stroke="#e8400f" stroke-width="2.2" marker-end="url(#a2h)"/>
+ <text x="410" y="14" text-anchor="middle" font-size="14" fill="#e8400f" font-weight="600">ошибка предсказания: откат по снимку и новый адрес за 1 такт</text>
+ <text x="540" y="410" text-anchor="middle" font-size="14" fill="currentColor">слева направо: по порядку → вне порядка → снова по порядку</text>
+</svg>
+<figcaption>Команда берётся из L1 по предсказанному адресу. Её регистры переименовываются, чтобы ложные зависимости исчезли. Дальше она ждёт в IQ, пока не будут готовы операнды, и исполняется как только освободится порт, даже если старшие ещё ждут. В ROB команды уходят строго по порядку, поэтому снаружи всё выглядит так, будто исполнялось последовательно.</figcaption>
+</figure>
+
+<h2 id="steps">Каждый шаг ночи и что он дал по скорости</h2>
+<p>CoreMark на МГц в симуляции. Первые две строки — 1 итерация и идеальная память (любой адрес за такт). Начиная с третьей — 10 итераций и кэши с задержками как у Core 2, поэтому сравнивать надо с ними.</p>
+<div class="bars" id="bars"></div>
+
+<h2 id="vs">Рядом с Core 2 Duo: устройство то же, но в два раза уже</h2>
+<div class="scroll" style="border:0;padding:0;display:block">
+<table class="stack">
+ <thead><tr><th>Параметр</th><th>Core 2 Duo E8400 (2008)</th><th>Duo-RV</th></tr></thead>
+ <tbody id="cmp"></tbody>
+</table>
+</div>
+<p class="note">Проверенной цифры CoreMark на МГц для Core 2 я не нашёл, поэтому прямого сравнения «кто быстрее» здесь нет. Сравнение по устройству: ширина и размеры окна теперь как у Core 2. Главный отрыв Core 2 — частота 3 ГГц в настоящем кремнии и длинный конвейер, на котором её можно получить.</p>
+
+<h2 id="die">Почему схема не похожа на фото кристалла</h2>
+<p>Фото кристалла — это уже готовая физическая разводка: миллионы транзисторов, расставленных по площади. Схемы выше показывают устройство, а не разводку. Наш процессор сейчас существует как код на SystemVerilog. Чтобы получить такую картинку, нужны ещё два шага.</p>
+<ol style="max-width:70ch">
+ <li><b>Синтез:</b> код переводится в вентили (И, ИЛИ, триггеры). Открытый инструмент — Yosys.</li>
+ <li><b>Размещение и разводка:</b> вентили расставляются по площади и соединяются проводами. Открытые инструменты — OpenROAD/OpenLane под учебный техпроцесс 130 нм (SkyWater). Цветные картинки разводки открытых чипов — это рендеры именно этих инструментов.</li>
+</ol>
+<p>На этом ноуте сейчас не сделать: OpenLane нужен Linux (WSL), он занимает несколько гигабайт, а на диске C свободно около 1,4 ГБ. Пока вот набросок, как блоки легли бы по площади.</p>
+<figure>
+<svg viewBox="0 0 1000 560" role="img" aria-label="Набросок плана кристалла Duo-RV: память сверху, два ядра слева и справа, у каждого выборка, переименование и ROB, исполнение, L1 команд и данных, между ядрами арбитр, снизу общий L2">
+ <g fill="none" stroke="currentColor" stroke-width="2">
+  <rect x="10" y="10" width="980" height="540"/>
+  <rect x="30" y="28" width="940" height="44"/>
+  <rect x="30" y="90" width="430" height="270"/><rect x="540" y="90" width="430" height="270"/>
+  <rect x="475" y="90" width="50" height="270"/>
+  <rect x="30" y="378" width="940" height="152"/>
+ </g>
+ <g fill="none" stroke="currentColor" stroke-width="1.2">
+  <rect x="44" y="104" width="130" height="118"/><rect x="186" y="104" width="130" height="118"/><rect x="328" y="104" width="118" height="118"/>
+  <rect x="44" y="234" width="196" height="112"/><rect x="250" y="234" width="196" height="112"/>
+  <rect x="554" y="104" width="118" height="118"/><rect x="684" y="104" width="130" height="118"/><rect x="826" y="104" width="130" height="118"/>
+  <rect x="554" y="234" width="196" height="112"/><rect x="760" y="234" width="196" height="112"/>
+ </g>
+ <g stroke="currentColor" stroke-width="1" opacity=".35">
+  <path d="M44 254H240M44 274H240M44 294H240M44 314H240M44 334H240M250 254H446M250 274H446M250 294H446M250 314H446M250 334H446"/>
+  <path d="M554 254H750M554 274H750M554 294H750M554 314H750M554 334H750M760 254H956M760 274H956M760 294H956M760 314H956M760 334H956"/>
+  <path d="M30 398H970M30 418H970M30 438H970M30 458H970M30 478H970M30 498H970M30 518H970"/>
+  <path d="M148 378V530M266 378V530M384 378V530M502 378V530M620 378V530M738 378V530M856 378V530"/>
+ </g>
+ <g fill="currentColor" text-anchor="middle" font-size="14">
+  <text x="500" y="56" font-weight="600">Шина к памяти</text>
+  <text x="109" y="158" font-weight="600">Выборка</text><text x="109" y="178" font-size="12">предсказатель</text>
+  <text x="251" y="158" font-weight="600">Переимен.</text><text x="251" y="178" font-size="12">RAT, снимки</text>
+  <text x="387" y="158" font-weight="600">ROB · IQ</text><text x="387" y="178" font-size="12">регистры 128</text>
+  <text x="142" y="296" font-weight="600">L1 команд</text><text x="348" y="296" font-weight="600">L1 данных</text>
+  <text x="613" y="158" font-weight="600">ROB · IQ</text><text x="613" y="178" font-size="12">регистры 128</text>
+  <text x="749" y="158" font-weight="600">Переимен.</text><text x="749" y="178" font-size="12">RAT, снимки</text>
+  <text x="891" y="158" font-weight="600">Выборка</text><text x="891" y="178" font-size="12">предсказатель</text>
+  <text x="652" y="296" font-weight="600">L1 данных</text><text x="858" y="296" font-weight="600">L1 команд</text>
+  <text x="245" y="84" font-size="13">ядро 0</text><text x="755" y="84" font-size="13">ядро 1</text>
+  <text x="500" y="220" font-size="12" transform="rotate(-90 500 220)">арбитр · snoop</text>
+  <text x="500" y="460" font-weight="600" font-size="18" style="paint-order:stroke" stroke="var(--bg)" stroke-width="6">Общий L2</text>
+ </g>
+ <text x="500" y="546" text-anchor="middle" font-size="12" fill="#e8400f" font-weight="600" style="paint-order:stroke" stroke="var(--bg)" stroke-width="5">набросок, не настоящая разводка</text>
+</svg>
+<figcaption>Набросок, а не результат инструментов. Расклад как на фото четырёхъядерного кристалла Intel: ядра по бокам, общий кэш внизу, шина памяти сверху. Блоки кэша рисуются решёткой, потому что на кристалле это ровные массивы ячеек — их хорошо видно и на фото. Настоящие пропорции покажет только разводка.</figcaption>
+</figure>
+
+<h2 id="check">Как проверено</h2>
+<div class="cols">
+ <ul>
+  <li><b>60 официальных тестов RISC-V</b> (rv32ui, rv32um, rv32ua) проходят и на простом конвейере, и на внеочерёдном ядре.</li>
+  <li><b>CoreMark сам проверяет результат:</b> контрольные суммы list 0xe714, matrix 0x1fd7, state 0x8e3a совпадают с эталоном на обоих ядрах.</li>
+  <li><b>Тест двух ядер:</b> общий атомарный счётчик, спинлок на LR/SC, передача сообщения через fence.</li>
+ </ul>
+ <ul>
+  <li><b>Проверка самих тестов:</b> ядро со специально сломанным вычитанием падает на тесте sub. Неатомарный счётчик на двух ядрах теряет обновления, и тест это ловит.</li>
+  <li><b>Два независимых симулятора</b> (Icarus и Verilator) дают одинаковое число тактов.</li>
+ </ul>
+</div>
+
+<h2 id="limits">Чего пока нет — честно</h2>
+<div class="cols">
+ <ul>
+  <li><b>Кэши — модель задержек.</b> Теги, вытеснение, промахи и межъядерная инвалидация настоящие, а данные берутся из общей памяти. Поэтому когерентность функционально гарантирована, а не реализована протоколом.</li>
+  <li><b>Одна загрузка из L1 за такт,</b> у Core 2 тоже одна. Сохранение отставляется одно за такт.</li>
+  <li><b>Нет синтеза:</b> неизвестны частота и площадь, ядро не проверялось на FPGA.</li>
+ </ul>
+ <ul>
+  <li><b>Нет операционной системы:</b> нет привилегированных режимов, прерываний и MMU. Запускаются программы на C без ОС.</li>
+  <li><b>CoreMark неофициальный:</b> правило «не меньше 10 секунд» в симуляции не выполнить.</li>
+  <li><b>Конвейер короткий,</b> поэтому штраф за ошибку предсказания у нас меньше, чем у 14-стадийного Core 2. На реальной частоте его пришлось бы удлинить.</li>
+ </ul>
+</div>
+</main>
+<script>
+{
+const steps=[
+ ['Простой конвейер, 5 стадий',2.60,0],
+ ['Внеочерёдное, идеальная память',5.39,0],
+ ['+ кэши L1 и L2 с задержками',4.76,0],
+ ['+ gshare, стек возвратов, BTB 512',5.12,0],
+ ['+ ROB 64, LSQ 32, регистров 128',5.14,0],
+ ['+ раннее восстановление',5.34,0],
+ ['Duo-ядра ширины 2, каждое',5.41,0],
+ ['Ширина 4: 3 ALU, 2 AGU, ROB 96',6.72,0],
+ ['+ гибридный предсказатель',6.86,0],
+ ['Duo ширины 4: каждое из двух ядер',6.80,1]
+];
+const max=7.2;
+document.getElementById('bars').innerHTML=steps.map(([t,v,h])=>`<div class="bar${h?' hot':''}"><div class="t">${t}</div><div class="w"><div class="f" style="width:${(v/max*100).toFixed(1)}%">${v.toFixed(2).replace('.',',')}</div></div></div>`).join('');
+const cmp=[
+ ['Система команд','x86-64','RISC-V RV32IMA'],
+ ['Ядер','2','2'],
+ ['Команд за такт (декод)','4','4'],
+ ['Буфер переупорядочивания','96','96'],
+ ['Исполнительные порты','3 ALU, 3 памяти','3 ALU, MUL/DIV, 2 AGU'],
+ ['Станция резервирования','32','32'],
+ ['Очереди памяти','32 загрузки + 20 сохранений','32 общих'],
+ ['L1 команд / данных','32 + 32 КБ, 8 путей','32 + 32 КБ, 8 путей'],
+ ['Задержка L1 данных','3 такта','3 такта'],
+ ['L2','6 МБ общий','общий, 15 тактов'],
+ ['Предсказание переходов','гибридное, с историей','gshare 16K + бимодальный + выбор, стек возвратов'],
+ ['Синхронизация ядер','lock-префикс, MESI','LR/SC и AMO, snoop-инвалидация'],
+ ['Частота','3,0 ГГц, 45 нм','только симуляция']
+];
+document.getElementById('cmp').innerHTML=cmp.map(([a,b,c])=>`<tr><td>${a}</td><td>${b}</td><td class="us">${c}</td></tr>`).join('');
+}
+</script>
+</body>
+</html>

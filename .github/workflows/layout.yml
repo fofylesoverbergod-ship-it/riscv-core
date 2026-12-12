@@ -1,0 +1,40 @@
+name: layout
+on:
+  workflow_dispatch:
+    inputs:
+      design:
+        description: "папка в flow/ (pipe, ooo4)"
+        default: pipe
+jobs:
+  orfs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    container: openroad/orfs:latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: RTL -> GDS (OpenROAD-flow-scripts, sky130hd)
+        shell: bash
+        run: |
+          export REPO=$GITHUB_WORKSPACE
+          source /OpenROAD-flow-scripts/env.sh
+          cd /OpenROAD-flow-scripts/flow
+          nproc; free -g
+          make DESIGN_CONFIG=$REPO/flow/${{ inputs.design }}/config.mk
+      - name: Картинки
+        if: always()
+        shell: bash
+        run: |
+          source /OpenROAD-flow-scripts/env.sh
+          cd /OpenROAD-flow-scripts/flow
+          D=$(ls -d results/sky130hd/*/base | head -1)
+          mkdir -p $GITHUB_WORKSPACE/layout-out
+          export ODB=$D/6_final.odb OUT=$GITHUB_WORKSPACE/layout-out QT_QPA_PLATFORM=offscreen
+          openroad -no_init -exit $GITHUB_WORKSPACE/flow/render.tcl || true
+          cp -r reports logs $GITHUB_WORKSPACE/layout-out/ || true
+          cp $D/6_final.gds $D/6_final.v $GITHUB_WORKSPACE/layout-out/ 2>/dev/null || true
+          ls -la $GITHUB_WORKSPACE/layout-out
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: layout-${{ inputs.design }}
+          path: layout-out

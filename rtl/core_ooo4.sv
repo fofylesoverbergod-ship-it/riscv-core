@@ -1,0 +1,706 @@
+// Этап 4: широкое ядро RV32IMA с внеочерёдным исполнением, параметризованное по ширине W.
+// Пропорции как у Core 2 (Conroe/Penryn):
+//   выборка, декодирование/переименование и отставка — W=4 команды за такт
+//   ROB 96 записей (массив 128, занятость ограничена 96), станция резервирования 32, LSQ 32, физрегистров 128
+//   порты: NA=3 ALU (все умеют переходы), MUL/DIV, 2 AGU, 1 загрузка из L1 за такт
+//   предсказание: BTB 512 + gshare 4096 + стек возвратов; раннее восстановление по 8 снимкам RAT
+//   кэши L1I/L1D 32 КБ (модель задержек) + общий L2, атомарные LR/SC/AMO у головы ROB
+module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W = 4, parameter NA = 3) (
+  input  logic        clk,
+  input  logic        rst,
+  output logic [31:0] imem_addr,
+  input  logic [W*32-1:0] imem_rdata,    // W слов начиная с pc
+  output logic [31:0] dmem_raddr,
+  input  logic [31:0] dmem_rdata,
+  output logic [31:0] dmem_waddr,
+  output logic [31:0] dmem_wdata,
+  output logic [3:0]  dmem_wstrb,
+  output logic [2:0]  retire_cnt,
+  input  logic        snoop_we,
+  input  logic [31:0] snoop_addr,
+  input  logic        amo_block,
+  output logic        amo_go,
+  output logic [3*32-1:0] l2_qa,
+  output logic [2:0]  l2_qv,
+  input  logic [2:0]  l2_hit,
+  output logic [31:0] stat_dmiss, stat_imiss
+);
+  localparam NP=128, PW=7, NR=128, RW=7, ROBCAP=96, NQ=32, NL=32, LW=5, NF=16, FW=4;
+  localparam NG=2;                 // AGU-портов
+  localparam GH=14, NCK=16, CW=4;   // gshare 16K, бимодальный 4K, выбор 4K
+  localparam MUL_LAT=3, DIV_LAT=20;
+  localparam L1_LAT=3, L2_LAT=15, MEM_LAT=180;
+  localparam NWB = NA + 4;         // источников записи: ALU x NA, MUL, DIV, загрузка, атомарная
+  localparam OP_LUI=7'b0110111, OP_AUIPC=7'b0010111, OP_JAL=7'b1101111, OP_JALR=7'b1100111,
+             OP_BR=7'b1100011, OP_LD=7'b0000011, OP_ST=7'b0100011, OP_IMM=7'b0010011,
+             OP_OP=7'b0110011, OP_FENCE=7'b0001111, OP_SYS=7'b1110011, OP_AMO=7'b0101111;
+  localparam A_ADD=4'd0, A_SUB=4'd1, A_SLL=4'd2, A_SLT=4'd3, A_SLTU=4'd4, A_XOR=4'd5,
+             A_SRL=4'd6, A_SRA=4'd7, A_OR=4'd8, A_AND=4'd9;
+  localparam C_ALU=2'd0, C_MD=2'd1, C_MEM=2'd2;
+
+  typedef struct packed {
+    logic [31:0] imm;
+    logic [3:0]  alu; logic [1:0] asrc; logic bimm; logic [2:0] f3;
+    logic [4:0]  rs1, rs2, rd;
+    logic use1, use2, we, ld, st, br, jal, jalr, md, fencei, noiq, amo;
+    logic [4:0] aop;
+  } dec_t;
+
+  function automatic dec_t decode(input logic [31:0] ir);
+    dec_t d;
+    d = '0;
+    d.f3 = ir[14:12]; d.rs1 = ir[19:15]; d.rs2 = ir[24:20]; d.rd = ir[11:7];
+    case (ir[6:0])
+      OP_LUI:   begin d.imm={ir[31:12],12'd0}; d.asrc=2'd2; d.bimm=1; d.we=1; end
+      OP_AUIPC: begin d.imm={ir[31:12],12'd0}; d.asrc=2'd1; d.bimm=1; d.we=1; end
+      OP_JAL:   begin d.imm={{12{ir[31]}},ir[19:12],ir[20],ir[30:21],1'b0}; d.jal=1; d.we=1; end
+      OP_JALR:  begin d.imm={{20{ir[31]}},ir[31:20]}; d.jalr=1; d.we=1; d.use1=1; end
+      OP_BR:    begin d.imm={{20{ir[31]}},ir[7],ir[30:25],ir[11:8],1'b0}; d.br=1; d.use1=1; d.use2=1; end
+      OP_LD:    begin d.imm={{20{ir[31]}},ir[31:20]}; d.ld=1; d.we=1; d.use1=1; end
+      OP_ST:    begin d.imm={{20{ir[31]}},ir[31:25],ir[11:7]}; d.st=1; d.use1=1; d.use2=1; end
+      OP_IMM: begin
+        d.imm={{20{ir[31]}},ir[31:20]}; d.bimm=1; d.we=1; d.use1=1;
+        case (ir[14:12])
+          3'b000: d.alu=A_ADD; 3'b010: d.alu=A_SLT; 3'b011: d.alu=A_SLTU; 3'b100: d.alu=A_XOR;
+          3'b110: d.alu=A_OR;  3'b111: d.alu=A_AND; 3'b001: d.alu=A_SLL;
+          default: d.alu = ir[30] ? A_SRA : A_SRL;
+        endcase
+      end
+      OP_OP: begin
+        d.we=1; d.use1=1; d.use2=1;
+        if (ir[31:25]==7'b0000001) d.md=1;
+        else case (ir[14:12])
+          3'b000: d.alu = ir[30] ? A_SUB : A_ADD; 3'b001: d.alu=A_SLL; 3'b010: d.alu=A_SLT;
+          3'b011: d.alu=A_SLTU; 3'b100: d.alu=A_XOR; 3'b101: d.alu = ir[30] ? A_SRA : A_SRL;
+          3'b110: d.alu=A_OR; default: d.alu=A_AND;
+        endcase
+      end
+      OP_FENCE: begin d.fencei = 1; d.noiq=1; end
+      OP_SYS: if (ir[14:12]==3'b010 && ir[19:15]==5'd0 && ir[31:20]==12'hF14) begin
+                d.imm = HARTID; d.asrc=2'd2; d.bimm=1; d.we=1;
+              end else d.noiq=1;
+      OP_AMO: begin d.amo=1; d.aop=ir[31:27]; d.f3=3'b010; d.we=1; d.use1=1; d.use2=(ir[31:27]!=5'b00010); end
+      default:  d.noiq=1;
+    endcase
+    if (d.rd==5'd0) d.we=0;
+    if (!d.use1) d.rs1=0;
+    if (!d.use2) d.rs2=0;
+    return d;
+  endfunction
+
+  function automatic logic [31:0] alu_f(input logic [3:0] op, input logic [31:0] a, input logic [31:0] b);
+    case (op)
+      A_ADD:  return a + b;
+      A_SUB:  return a - b;
+      A_SLL:  return a << b[4:0];
+      A_SLT:  return {31'd0, $signed(a) < $signed(b)};
+      A_SLTU: return {31'd0, a < b};
+      A_XOR:  return a ^ b;
+      A_SRL:  return a >> b[4:0];
+      A_SRA:  return $unsigned($signed(a) >>> b[4:0]);
+      A_OR:   return a | b;
+      default:return a & b;
+    endcase
+  endfunction
+
+  function automatic logic [31:0] md_f(input logic [2:0] f3, input logic [31:0] a, input logic [31:0] b);
+    logic signed [63:0] ss, su; logic [63:0] uu;
+    ss = $signed({{32{a[31]}},a}) * $signed({{32{b[31]}},b});
+    su = $signed({{32{a[31]}},a}) * $signed({32'd0,b});
+    uu = {32'd0,a} * {32'd0,b};
+    case (f3)
+      3'd0: return ss[31:0];
+      3'd1: return ss[63:32];
+      3'd2: return su[63:32];
+      3'd3: return uu[63:32];
+      3'd4: return (b==0) ? 32'hffffffff : (a==32'h80000000 && b==32'hffffffff) ? a : $unsigned($signed(a) / $signed(b));
+      3'd5: return (b==0) ? 32'hffffffff : a / b;
+      3'd6: return (b==0) ? a : (a==32'h80000000 && b==32'hffffffff) ? 32'd0 : $unsigned($signed(a) % $signed(b));
+      default: return (b==0) ? a : a % b;
+    endcase
+  endfunction
+
+  function automatic logic br_f(input logic [2:0] f3, input logic [31:0] a, input logic [31:0] b);
+    case (f3)
+      3'b000: return a == b;
+      3'b001: return a != b;
+      3'b100: return $signed(a) <  $signed(b);
+      3'b101: return $signed(a) >= $signed(b);
+      3'b110: return a <  b;
+      3'b111: return a >= b;
+      default: return 1'b0;
+    endcase
+  endfunction
+
+  // ======================= состояние =======================
+  logic [31:0] pcf, now;
+  logic        btb_v   [0:511];
+  logic [20:0] btb_tag [0:511];
+  logic [31:0] btb_tgt [0:511];
+  logic [2:0]  btb_k   [0:511];
+  logic [1:0]  pht     [0:16383];
+  logic [1:0]  bim     [0:4095];
+  logic [1:0]  cho     [0:4095];   // 1x — доверять gshare
+  logic [GH-1:0] ghr;
+  logic [31:0] ras [0:7], aras [0:7]; logic [2:0] ras_tp, aras_tp;
+  // очередь выборки
+  logic [31:0]   fq_pc [0:NF-1], fq_ir [0:NF-1], fq_pn [0:NF-1];
+  logic [GH-1:0] fq_gh [0:NF-1];
+  logic [2:0]    fq_rtp [0:NF-1];
+  logic [FW-1:0] fq_h, fq_t; logic [FW:0] fq_n;
+  // переименование
+  logic [PW-1:0] rat [0:31], arat [0:31];
+  logic [NP-1:0] freev, rdy;
+  logic [31:0]   prf [0:NP-1];
+  // ROB
+  logic          rb_done [0:NR-1], rb_we [0:NR-1], rb_mem [0:NR-1], rb_st [0:NR-1], rb_amo [0:NR-1];
+  logic          rb_br [0:NR-1], rb_jal [0:NR-1], rb_jalr [0:NR-1], rb_tk [0:NR-1], rb_misp [0:NR-1], rb_fi [0:NR-1];
+  logic          rb_call [0:NR-1], rb_ret [0:NR-1];
+  logic [31:0]   rb_pc [0:NR-1], rb_npc [0:NR-1];
+  logic [4:0]    rb_rd [0:NR-1];
+  logic [PW-1:0] rb_pd [0:NR-1], rb_stale [0:NR-1];
+  logic [GH-1:0] rb_gh [0:NR-1];
+  logic [2:0]    rb_rtp [0:NR-1];
+  logic [RW-1:0] rob_h, rob_t; logic [RW:0] rob_n;
+  // снимки RAT
+  logic          ck_v [0:NCK-1];
+  logic [RW-1:0] ck_rob [0:NCK-1];
+  logic [PW-1:0] ck_rat [0:NCK*32-1];
+  // станция резервирования
+  logic          iq_v [0:NQ-1], iq_bimm [0:NQ-1], iq_br [0:NQ-1], iq_jal [0:NQ-1], iq_jalr [0:NQ-1], iq_st [0:NQ-1];
+  logic          iq_r1 [0:NQ-1], iq_r2 [0:NQ-1], iq_we [0:NQ-1];
+  logic [1:0]    iq_cls [0:NQ-1], iq_asrc [0:NQ-1];
+  logic [3:0]    iq_alu [0:NQ-1];
+  logic [2:0]    iq_f3 [0:NQ-1]; logic [CW-1:0] iq_ck [0:NQ-1];
+  logic [31:0]   iq_imm [0:NQ-1], iq_pc [0:NQ-1], iq_pn [0:NQ-1];
+  logic [PW-1:0] iq_p1 [0:NQ-1], iq_p2 [0:NQ-1], iq_pd [0:NQ-1];
+  logic [RW-1:0] iq_rob [0:NQ-1];
+  logic [LW-1:0] iq_lq [0:NQ-1];
+  // очередь памяти
+  logic          lq_st [0:NL-1], lq_av [0:NL-1], lq_done [0:NL-1], lq_we [0:NL-1], lq_amo [0:NL-1], lq_iss [0:NL-1];
+  logic [4:0]    lq_aop [0:NL-1];
+  logic [31:0]   lq_addr [0:NL-1], lq_data [0:NL-1], lq_rdy [0:NL-1];
+  logic [2:0]    lq_f3 [0:NL-1];
+  logic [PW-1:0] lq_pd [0:NL-1];
+  logic [RW-1:0] lq_rob [0:NL-1];
+  logic [LW-1:0] lq_h, lq_t; logic [LW:0] lq_n;
+  // MUL/DIV
+  logic          m_v [0:MUL_LAT-1], m_we [0:MUL_LAT-1];
+  logic [PW-1:0] m_pd [0:MUL_LAT-1]; logic [RW-1:0] m_rob [0:MUL_LAT-1]; logic [31:0] m_res [0:MUL_LAT-1];
+  logic          dv_busy, dv_we; logic [5:0] dv_cnt; logic [PW-1:0] dv_pd; logic [RW-1:0] dv_rob; logic [31:0] dv_res;
+  // атомарные
+  logic        resv_v; logic [31:0] resv_a;
+  logic [31:0] amo_new, amo_rd; logic amo_wr, amo_cand;
+  // сброс и восстановление (объявления заранее)
+  logic flush; logic [31:0] flush_pc;
+  logic rec; logic [RW-1:0] rec_rob, rec_age; logic [CW-1:0] rec_ck; logic [31:0] rec_npc; logic rec_tk, rec_br;
+  logic [NP-1:0] rec_free; logic [LW:0] rec_lqn;
+  function automatic logic [RW-1:0] age_of(input logic [RW-1:0] r); return r - rob_h; endfunction
+  // запись результатов
+  logic          wv [0:NWB-1]; logic [PW-1:0] wp [0:NWB-1]; logic [31:0] wd [0:NWB-1];
+  function automatic logic wk(input logic [PW-1:0] p);
+    logic h; h = 0;
+    for (int i=0;i<NWB;i++) if (wv[i] && wp[i]==p) h = 1;
+    return h;
+  endfunction
+
+  // ======================= ВЫБОРКА =======================
+  assign imem_addr = pcf;
+  function automatic logic btb_hit(input logic [31:0] pc);
+    return btb_v[pc[10:2]] && btb_tag[pc[10:2]] == pc[31:11];
+  endfunction
+  function automatic logic [13:0] gidx(input logic [31:0] pc, input logic [GH-1:0] g);
+    return pc[15:2] ^ g;
+  endfunction
+  function automatic logic pred(input logic [31:0] pc, input logic [GH-1:0] g);
+    return cho[pc[13:2]][1] ? pht[gidx(pc, g)][1] : bim[pc[13:2]][1];
+  endfunction
+  logic [31:0] f_pn [0:W-1]; logic [GH-1:0] f_gh [0:W-1];
+  logic [31:0] f_next; logic [3:0] f_cnt; logic [GH-1:0] ghr_n; logic [2:0] f_rk; logic [31:0] f_rpc;
+  always_comb begin
+    logic stop; logic [GH-1:0] g; logic [31:0] pk, tgt; logic hit, tk; logic [2:0] kd;
+    g = ghr; stop = 0; f_cnt = 0; f_next = pcf; f_rk = 3'd7; f_rpc = 0;
+    for (int k=0;k<W;k++) begin
+      pk = pcf + 32'(4*k);
+      f_pn[k] = 0; f_gh[k] = g;
+      if (!stop && ({1'b0, pcf[5:2]} + 5'(k)) < 5'd16) begin
+        hit = btb_hit(pk); kd = btb_k[pk[10:2]];
+        tk  = hit && (kd != 3'd0 || pred(pk, g));
+        tgt = (kd == 3'd3) ? ras[ras_tp] : btb_tgt[pk[10:2]];
+        if (hit && kd == 3'd0) g = {g[GH-2:0], tk};
+        if (tk) begin f_pn[k] = tgt; stop = 1; f_next = tgt; f_rk = kd; f_rpc = pk; end
+        else begin f_pn[k] = pk + 32'd4; f_next = pk + 32'd4; end
+        f_cnt = 4'(k + 1);
+      end
+    end
+    ghr_n = g;
+  end
+  // I$
+  logic ic_h, ic_h1u; logic [31:0] ic_r, ic_r1u;
+  wire  ic_ok = ic_h && ic_r <= now;
+  wire [31:0] ic_ft = now + (l2_hit[1] ? L2_LAT : MEM_LAT);
+  cache_tags #(.SETS(64), .WAYS(8), .LB(6)) icache(.clk(clk), .rst(rst),
+    .la0(pcf), .h0(ic_h), .r0(ic_r), .la1(32'd0), .h1(ic_h1u), .r1(ic_r1u),
+    .f0v(!ic_h), .f0a(pcf), .f0t(ic_ft), .f1v(1'b0), .f1a(32'd0), .f1t(32'd0),
+    .iv(1'b0), .ia(32'd0), .misses(stat_imiss), .accesses_unused());
+  wire fetch_ok = (fq_n <= NF-W) && ic_ok;
+
+  // ======================= ДЕКОД / ПЕРЕИМЕНОВАНИЕ =======================
+  dec_t          dk [0:W-1];
+  logic [31:0]   dpc [0:W-1], dpn [0:W-1], dcn [0:W-1];
+  logic          dmis [0:W-1];
+  logic [GH-1:0] dgh [0:W-1]; logic [2:0] drtp [0:W-1];
+  logic [PW-1:0] sp1 [0:W-1], sp2 [0:W-1], spd [0:W-1], sst [0:W-1];
+  logic          sr1 [0:W-1], sr2 [0:W-1];
+  logic [$clog2(NQ)-1:0] sq [0:W-1];
+  logic [LW-1:0] sl [0:W-1];
+  logic [CW-1:0] sck [0:W-1];
+  logic [PW-1:0] rak [0:W*32-1];          // RAT после каждого слота (для снимков)
+  logic [3:0]    nd; logic [3:0] nmem_nd;
+  logic          dec_redir; logic [31:0] dec_tgt; logic [GH-1:0] dec_gh;
+  logic [$clog2(NP):0] nfree; logic [$clog2(NQ):0] iqfree; logic [CW:0] nck;
+
+  always_comb begin
+    logic [PW-1:0] ra [0:31]; logic [31:0] grp;
+    logic [PW-1:0] fpl [0:W-1]; logic [$clog2(NQ)-1:0] iql [0:W-1]; logic [CW-1:0] ckl [0:W-1];
+    int nfp, niq, nckf, cwe, ciq, cmem, cck; logic ok, seen_mis;
+    for (int k=0;k<W;k++) begin
+      dk[k]  = decode(fq_ir[fq_h + FW'(k)]);
+      dpc[k] = fq_pc[fq_h + FW'(k)]; dpn[k] = fq_pn[fq_h + FW'(k)];
+      dgh[k] = fq_gh[fq_h + FW'(k)]; drtp[k] = fq_rtp[fq_h + FW'(k)];
+      dcn[k] = dk[k].jal ? dpc[k] + dk[k].imm : dpc[k] + 32'd4;
+      dmis[k] = !(dk[k].br || dk[k].jalr) && dpn[k] != dcn[k];
+    end
+    // свободные ресурсы: первые W физрегистров, мест в IQ, снимков
+    nfree = 0; nfp = 0; for (int k=0;k<W;k++) fpl[k] = 0;
+    for (int i=0;i<NP;i++) if (freev[i]) begin nfree = nfree + 1'b1; if (nfp < W) begin fpl[nfp] = PW'(i); nfp++; end end
+    iqfree = 0; niq = 0; for (int k=0;k<W;k++) iql[k] = 0;
+    for (int i=0;i<NQ;i++) if (!iq_v[i]) begin iqfree = iqfree + 1'b1; if (niq < W) begin iql[niq] = i[$clog2(NQ)-1:0]; niq++; end end
+    nck = 0; nckf = 0; for (int k=0;k<W;k++) ckl[k] = 0;
+    for (int i=0;i<NCK;i++) if (!ck_v[i]) begin nck = nck + 1'b1; if (nckf < W) begin ckl[nckf] = CW'(i); nckf++; end end
+    // переименование всей группы (применится только первые nd)
+    for (int i=0;i<32;i++) ra[i] = rat[i];
+    grp = 0; cwe = 0; ciq = 0; cmem = 0; cck = 0; nd = 0; ok = 1; seen_mis = 0; nmem_nd = 0;
+    for (int k=0;k<W;k++) begin
+      sp1[k] = ra[dk[k].rs1]; sr1[k] = grp[dk[k].rs1] ? 1'b0 : (rdy[sp1[k]] | wk(sp1[k]));
+      sp2[k] = ra[dk[k].rs2]; sr2[k] = grp[dk[k].rs2] ? 1'b0 : (rdy[sp2[k]] | wk(sp2[k]));
+      sst[k] = ra[dk[k].rd];
+      spd[k] = dk[k].we ? fpl[cwe] : '0;
+      sq[k]  = iql[ciq];
+      sl[k]  = lq_t + LW'(cmem);
+      sck[k] = ckl[cck];
+      if (dk[k].we) begin ra[dk[k].rd] = fpl[cwe]; grp[dk[k].rd] = 1'b1; cwe++; end
+      if (!dk[k].noiq) ciq++;
+      if (dk[k].ld | dk[k].st | dk[k].amo) cmem++;
+      if (dk[k].br | dk[k].jalr) cck++;
+      for (int i=0;i<32;i++) rak[k*32+i] = ra[i];
+      // можно ли взять слоты 0..k
+      if (ok && !seen_mis && k < fq_n && (rob_n + RW'(k+1)) <= ROBCAP && cwe <= nfree && ciq <= iqfree &&
+          cmem <= (NL - lq_n) && cck <= nck) begin
+        nd = 4'(k+1); nmem_nd = 4'(cmem);
+      end else ok = 0;
+      if (dmis[k]) seen_mis = 1;
+    end
+    if (flush || rec) begin nd = 0; nmem_nd = 0; end
+    dec_redir = 0; dec_tgt = 0; dec_gh = 0;
+    for (int k=W-1;k>=0;k--) if (k < nd && dmis[k]) begin dec_redir = 1; dec_tgt = dcn[k]; dec_gh = dgh[k]; end
+  end
+
+  // ======================= ВЫДАЧА / ИСПОЛНЕНИЕ =======================
+  logic [$clog2(NQ)-1:0] ia [0:NA-1], ig [0:NG-1], im;
+  logic va [0:NA-1], vg [0:NG-1], vm;
+  always_comb begin
+    logic [NQ-1:0] picked; logic [RW-1:0] best, age; logic f;
+    picked = 0;
+    for (int n=0;n<NA;n++) begin
+      va[n] = 0; ia[n] = 0; best = '1; f = 0;
+      for (int i=0;i<NQ;i++) if (iq_v[i] && iq_r1[i] && iq_r2[i] && iq_cls[i]==C_ALU && !picked[i]) begin
+        age = age_of(iq_rob[i]);
+        if (!f || age < best) begin ia[n] = i[$clog2(NQ)-1:0]; best = age; f = 1; end
+      end
+      va[n] = f && !flush; if (f) picked[ia[n]] = 1'b1;
+    end
+    for (int n=0;n<NG;n++) begin
+      vg[n] = 0; ig[n] = 0; best = '1; f = 0;
+      for (int i=0;i<NQ;i++) if (iq_v[i] && iq_r1[i] && iq_r2[i] && iq_cls[i]==C_MEM && !picked[i]) begin
+        age = age_of(iq_rob[i]);
+        if (!f || age < best) begin ig[n] = i[$clog2(NQ)-1:0]; best = age; f = 1; end
+      end
+      vg[n] = f && !flush; if (f) picked[ig[n]] = 1'b1;
+    end
+    vm = 0; im = 0; best = '1; f = 0;
+    for (int i=0;i<NQ;i++) if (iq_v[i] && iq_r1[i] && iq_r2[i] && iq_cls[i]==C_MD && (!iq_f3[i][2] || !dv_busy)) begin
+      age = age_of(iq_rob[i]);
+      if (!f || age < best) begin im = i[$clog2(NQ)-1:0]; best = age; f = 1; end
+    end
+    vm = f && !flush;
+  end
+
+  logic [31:0] xr [0:NA-1], xnpc [0:NA-1]; logic xtk [0:NA-1], xmis [0:NA-1];
+  always_comb begin
+    for (int n=0;n<NA;n++) begin
+      logic [$clog2(NQ)-1:0] e; logic [31:0] a, b, oa, ob, tgt;
+      e  = ia[n];
+      a  = prf[iq_p1[e]]; b = prf[iq_p2[e]];
+      oa = iq_asrc[e]==2'd1 ? iq_pc[e] : iq_asrc[e]==2'd2 ? 32'd0 : a;
+      ob = iq_bimm[e] ? iq_imm[e] : b;
+      xr[n]   = (iq_jal[e] || iq_jalr[e]) ? iq_pc[e] + 32'd4 : alu_f(iq_alu[e], oa, ob);
+      xtk[n]  = iq_br[e] ? br_f(iq_f3[e], a, b) : (iq_jal[e] || iq_jalr[e]);
+      tgt     = iq_jalr[e] ? ((a + iq_imm[e]) & ~32'd1) : iq_pc[e] + iq_imm[e];
+      xnpc[n] = xtk[n] ? tgt : iq_pc[e] + 32'd4;
+      xmis[n] = (iq_br[e] || iq_jalr[e]) && xnpc[n] != iq_pn[e];
+    end
+  end
+  wire [31:0] md_res = md_f(iq_f3[im], prf[iq_p1[im]], prf[iq_p2[im]]);
+
+  // раннее восстановление: старшее из ошибившихся ветвлений
+  always_comb begin
+    logic [LW-1:0] p; logic [RW-1:0] best;
+    rec = 0; rec_rob = 0; rec_ck = 0; rec_npc = 0; rec_tk = 0; rec_br = 0; best = '1;
+    for (int n=0;n<NA;n++) if (va[n] && xmis[n] && (!rec || age_of(iq_rob[ia[n]]) < best)) begin
+      rec = 1; best = age_of(iq_rob[ia[n]]);
+      rec_rob = iq_rob[ia[n]]; rec_ck = iq_ck[ia[n]]; rec_npc = xnpc[n]; rec_tk = xtk[n]; rec_br = iq_br[ia[n]];
+    end
+    if (flush) rec = 0;
+    rec_age = age_of(rec_rob);
+    rec_free = '0;
+    for (int i=0;i<NR;i++)
+      if (age_of(RW'(i)) > rec_age && {1'b0, age_of(RW'(i))} < rob_n && rb_we[i]) rec_free[rb_pd[i]] = 1'b1;
+    rec_lqn = 0;
+    for (int i=0;i<NL;i++) begin
+      p = lq_h + LW'(i);
+      if (i < lq_n && age_of(lq_rob[p]) < rec_age) rec_lqn = rec_lqn + 1'b1;
+    end
+  end
+
+  // ======================= ПАМЯТЬ =======================
+  logic dh0, dh1; logic [31:0] dr0, dr1;
+  logic li_v; logic [LW-1:0] li_e; logic [31:0] li_rdy;
+  logic df1v; logic [31:0] df1a, df1t;
+  cache_tags #(.SETS(64), .WAYS(8), .LB(6)) dcache(.clk(clk), .rst(rst),
+    .la0(lq_addr[li_e]), .h0(dh0), .r0(dr0), .la1(lq_addr[lq_h]), .h1(dh1), .r1(dr1),
+    .f0v(li_v && !dh0), .f0a(lq_addr[li_e]), .f0t(li_rdy), .f1v(df1v), .f1a(df1a), .f1t(df1t),
+    .iv(snoop_we), .ia(snoop_addr), .misses(stat_dmiss), .accesses_unused());
+
+  logic ld_v; logic [LW-1:0] ld_e; logic [31:0] ld_val;
+  assign dmem_raddr = amo_go ? {lq_addr[lq_h][31:2], 2'b00} : {lq_addr[ld_e][31:2], 2'b00};
+  always_comb begin
+    logic stop, found, fi; logic [LW-1:0] p; logic [31:0] w, sh;
+    li_v = 0; li_e = 0; stop = 0; fi = 0;
+    for (int i=0;i<NL;i++) begin
+      p = lq_h + LW'(i);
+      if (i < lq_n && !stop && !fi) begin
+        if (lq_amo[p]) stop = 1;
+        else if (lq_st[p]) begin if (!lq_av[p]) stop = 1; end
+        else if (lq_av[p] && !lq_done[p] && !lq_iss[p]) begin li_e = p; fi = 1; end
+      end
+    end
+    li_v = fi && !flush;
+    li_rdy = dh0 ? ((dr0 > now + (L1_LAT-2)) ? dr0 : now + (L1_LAT-2))
+                 : now + ((l2_hit[0] ? L2_LAT : MEM_LAT) - 2);
+    ld_v = 0; ld_e = 0; found = 0;
+    for (int i=0;i<NL;i++) begin
+      p = lq_h + LW'(i);
+      if (i < lq_n && !found && !lq_st[p] && !lq_amo[p] && lq_iss[p] && !lq_done[p] && lq_rdy[p] <= now) begin ld_e = p; found = 1; end
+    end
+    ld_v = found && !flush && !amo_go;
+    w = dmem_rdata;
+    for (int i=0;i<NL;i++) begin
+      p = lq_h + LW'(i);
+      if (i < lq_n && LW'(p - lq_h) < LW'(ld_e - lq_h) && lq_st[p] && lq_addr[p][31:2]==lq_addr[ld_e][31:2]) begin
+        logic [31:0] sd; logic [3:0] sm; logic [1:0] o;
+        o  = lq_addr[p][1:0];
+        sd = lq_f3[p][1:0]==2'd0 ? {4{lq_data[p][7:0]}} : lq_f3[p][1:0]==2'd1 ? {2{lq_data[p][15:0]}} : lq_data[p];
+        sm = lq_f3[p][1:0]==2'd0 ? (4'b0001 << o) : lq_f3[p][1:0]==2'd1 ? (o[1] ? 4'b1100 : 4'b0011) : 4'b1111;
+        for (int b=0;b<4;b++) if (sm[b]) w[b*8 +: 8] = sd[b*8 +: 8];
+      end
+    end
+    sh = w >> {lq_addr[ld_e][1:0], 3'b000};
+    case (lq_f3[ld_e])
+      3'b000: ld_val = {{24{sh[7]}},  sh[7:0]};
+      3'b001: ld_val = {{16{sh[15]}}, sh[15:0]};
+      3'b100: ld_val = {24'd0, sh[7:0]};
+      3'b101: ld_val = {16'd0, sh[15:0]};
+      default: ld_val = w;
+    endcase
+  end
+
+  always_comb begin
+    logic [31:0] o, b; o = dmem_rdata; b = lq_data[lq_h];
+    amo_cand = !flush && rob_n >= 1 && rb_amo[rob_h] && !rb_done[rob_h] && lq_n >= 1 && lq_amo[lq_h] && lq_av[lq_h] && !amo_block;
+    amo_go = amo_cand && dh1 && dr1 <= now;
+    amo_wr = 1; amo_rd = o; amo_new = b;
+    case (lq_aop[lq_h])
+      5'b00010: amo_wr = 0;
+      5'b00011: begin amo_wr = resv_v && resv_a[31:2]==lq_addr[lq_h][31:2]; amo_rd = amo_wr ? 32'd0 : 32'd1; end
+      5'b00001: amo_new = b;
+      5'b00000: amo_new = o + b;
+      5'b00100: amo_new = o ^ b;
+      5'b01100: amo_new = o & b;
+      5'b01000: amo_new = o | b;
+      5'b10000: amo_new = ($signed(o) < $signed(b)) ? o : b;
+      5'b10100: amo_new = ($signed(o) > $signed(b)) ? o : b;
+      5'b11000: amo_new = (o < b) ? o : b;
+      default:  amo_new = (o > b) ? o : b;
+    endcase
+  end
+
+  // ======================= ОТСТАВКА =======================
+  logic          cm [0:W-1]; logic [RW-1:0] ch [0:W-1];
+  logic [2:0]    nc, nm; logic do_st; logic [LW-1:0] sidx; logic [RW-1:0] fh;
+  logic [PW-1:0] arat_n [0:31]; logic [NP-1:0] used_n, freed;
+  logic [31:0]   aras_n [0:7]; logic [2:0] aras_tp_n;
+  always_comb begin
+    logic ok; int nst, nmem;
+    ok = 1; nst = 0; nmem = 0; nc = 0; nm = 0; flush = 0; flush_pc = 0; do_st = 0; sidx = lq_h; fh = rob_h;
+    for (int i=0;i<32;i++) arat_n[i] = arat[i];
+    for (int i=0;i<8;i++) aras_n[i] = aras[i];
+    aras_tp_n = aras_tp; freed = '0;
+    for (int k=0;k<W;k++) begin
+      ch[k] = rob_h + RW'(k);
+      cm[k] = 0;
+      if (ok && RW'(k) < rob_n && rb_done[ch[k]] && !(rb_st[ch[k]] && nst >= 1)) begin
+        cm[k] = 1; nc = nc + 1'b1;
+        if (rb_st[ch[k]]) begin do_st = 1; sidx = lq_h + LW'(nmem); nst++; end
+        if (rb_mem[ch[k]]) begin nmem++; nm = nm + 1'b1; end
+        if (rb_we[ch[k]]) begin arat_n[rb_rd[ch[k]]] = rb_pd[ch[k]]; freed[rb_stale[ch[k]]] = 1'b1; end
+        if (rb_ret[ch[k]]) aras_tp_n = aras_tp_n - 1'b1;
+        if (rb_call[ch[k]]) begin aras_tp_n = aras_tp_n + 1'b1; aras_n[aras_tp_n] = rb_pc[ch[k]] + 32'd4; end
+        if (rb_misp[ch[k]] || rb_fi[ch[k]]) begin
+          flush = 1; fh = ch[k]; flush_pc = rb_fi[ch[k]] ? rb_pc[ch[k]] + 32'd4 : rb_npc[ch[k]]; ok = 0;
+        end
+      end else ok = 0;
+    end
+    used_n = '0; for (int i=0;i<32;i++) used_n[arat_n[i]] = 1'b1;
+    retire_cnt = nc;
+  end
+
+  always_comb begin
+    logic [1:0] o; o = lq_addr[sidx][1:0];
+    if (amo_go) begin
+      dmem_waddr = {lq_addr[lq_h][31:2], 2'b00}; dmem_wdata = amo_new; dmem_wstrb = amo_wr ? 4'b1111 : 4'b0000;
+    end else begin
+      dmem_waddr = {lq_addr[sidx][31:2], 2'b00};
+      dmem_wdata = lq_f3[sidx][1:0]==2'd0 ? {4{lq_data[sidx][7:0]}} : lq_f3[sidx][1:0]==2'd1 ? {2{lq_data[sidx][15:0]}} : lq_data[sidx];
+      dmem_wstrb = !do_st ? 4'b0 : lq_f3[sidx][1:0]==2'd0 ? (4'b0001 << o) : lq_f3[sidx][1:0]==2'd1 ? (o[1] ? 4'b1100 : 4'b0011) : 4'b1111;
+    end
+    if (amo_cand && !dh1) begin df1v = 1; df1a = lq_addr[lq_h]; end
+    else begin df1v = do_st; df1a = lq_addr[sidx]; end
+    df1t = now + (l2_hit[2] ? L2_LAT : MEM_LAT);
+    l2_qa = {df1a, pcf, lq_addr[li_e]};
+    l2_qv = {df1v, !ic_h, li_v && !dh0};
+  end
+
+  always_comb begin
+    for (int n=0;n<NA;n++) begin wv[n] = va[n] && iq_we[ia[n]]; wp[n] = iq_pd[ia[n]]; wd[n] = xr[n]; end
+    wv[NA]   = m_v[MUL_LAT-1] && m_we[MUL_LAT-1]; wp[NA]   = m_pd[MUL_LAT-1]; wd[NA]   = m_res[MUL_LAT-1];
+    wv[NA+1] = dv_busy && dv_cnt==0 && dv_we;     wp[NA+1] = dv_pd;            wd[NA+1] = dv_res;
+    wv[NA+2] = ld_v && lq_we[ld_e];               wp[NA+2] = lq_pd[ld_e];      wd[NA+2] = ld_val;
+    wv[NA+3] = amo_go && lq_we[lq_h];             wp[NA+3] = lq_pd[lq_h];      wd[NA+3] = amo_rd;
+  end
+
+  // ======================= ТАКТ =======================
+  always_ff @(posedge clk) begin
+    if (rst) begin
+      pcf <= RESET_PC; now <= 0; fq_h <= 0; fq_t <= 0; fq_n <= 0;
+      rob_h <= 0; rob_t <= 0; rob_n <= 0; lq_h <= 0; lq_t <= 0; lq_n <= 0;
+      dv_busy <= 0; resv_v <= 0;
+      for (int i=0;i<MUL_LAT;i++) m_v[i] <= 0;
+      for (int i=0;i<NQ;i++) iq_v[i] <= 0;
+      for (int i=0;i<512;i++) btb_v[i] <= 0;
+      for (int i=0;i<16384;i++) pht[i] <= 2'b01;
+      for (int i=0;i<4096;i++) begin bim[i] <= 2'b01; cho[i] <= 2'b01; end
+      ghr <= 0; ras_tp <= 0; aras_tp <= 0;
+      for (int i=0;i<NCK;i++) ck_v[i] <= 0;
+      for (int i=0;i<32;i++) begin rat[i] <= PW'(i); arat[i] <= PW'(i); end
+      for (int i=0;i<NP;i++) begin prf[i] <= 0; freev[i] <= (i >= 32); end
+      rdy <= '1;
+    end else begin
+      now <= now + 1;
+      // ---------- результаты ----------
+      for (int k=0;k<NWB;k++) if (wv[k]) begin prf[wp[k]] <= wd[k]; rdy[wp[k]] <= 1'b1; end
+      for (int n=0;n<NA;n++) if (va[n]) begin
+        rb_done[iq_rob[ia[n]]] <= 1; rb_tk[iq_rob[ia[n]]] <= xtk[n]; rb_npc[iq_rob[ia[n]]] <= xnpc[n];
+        rb_misp[iq_rob[ia[n]]] <= 0; iq_v[ia[n]] <= 0;
+        if (iq_br[ia[n]] || iq_jalr[ia[n]]) ck_v[iq_ck[ia[n]]] <= 0;
+      end
+      if (m_v[MUL_LAT-1]) rb_done[m_rob[MUL_LAT-1]] <= 1;
+      if (dv_busy && dv_cnt==0) begin rb_done[dv_rob] <= 1; dv_busy <= 0; end
+      else if (dv_busy) dv_cnt <= dv_cnt - 1'b1;
+      if (li_v) begin lq_iss[li_e] <= 1; lq_rdy[li_e] <= li_rdy; end
+      if (ld_v) begin rb_done[lq_rob[ld_e]] <= 1; lq_done[ld_e] <= 1; end
+      if (amo_go) begin
+        rb_done[lq_rob[lq_h]] <= 1;
+        if (lq_aop[lq_h]==5'b00010) begin resv_v <= 1; resv_a <= lq_addr[lq_h]; end
+        else if (lq_aop[lq_h]==5'b00011) resv_v <= 0;
+      end
+      if (snoop_we && snoop_addr[31:2]==resv_a[31:2] && !(amo_go && lq_aop[lq_h]==5'b00010)) resv_v <= 0;
+      for (int i=0;i<NQ;i++) begin
+        if (wk(iq_p1[i])) iq_r1[i] <= 1;
+        if (wk(iq_p2[i])) iq_r2[i] <= 1;
+      end
+      for (int i=MUL_LAT-1;i>0;i--) begin m_v[i] <= m_v[i-1]; m_we[i] <= m_we[i-1]; m_pd[i] <= m_pd[i-1]; m_rob[i] <= m_rob[i-1]; m_res[i] <= m_res[i-1]; end
+      m_v[0] <= 0;
+      if (vm && !(rec && age_of(iq_rob[im]) > rec_age)) begin
+        iq_v[im] <= 0;
+        if (!iq_f3[im][2]) begin m_v[0] <= 1; m_we[0] <= iq_we[im]; m_pd[0] <= iq_pd[im]; m_rob[0] <= iq_rob[im]; m_res[0] <= md_res; end
+        else begin dv_busy <= 1; dv_cnt <= DIV_LAT-1; dv_we <= iq_we[im]; dv_pd <= iq_pd[im]; dv_rob <= iq_rob[im]; dv_res <= md_res; end
+      end
+      for (int n=0;n<NG;n++) if (vg[n]) begin
+        iq_v[ig[n]] <= 0;
+        lq_av[iq_lq[ig[n]]] <= 1; lq_addr[iq_lq[ig[n]]] <= prf[iq_p1[ig[n]]] + iq_imm[ig[n]]; lq_data[iq_lq[ig[n]]] <= prf[iq_p2[ig[n]]];
+        if (iq_st[ig[n]] && !lq_amo[iq_lq[ig[n]]]) rb_done[iq_rob[ig[n]]] <= 1;
+      end
+
+      // ---------- отставка ----------
+      for (int i=0;i<32;i++) arat[i] <= arat_n[i];
+      rob_h <= rob_h + RW'(nc); lq_h <= lq_h + LW'(nm);
+      for (int i=0;i<8;i++) aras[i] <= aras_n[i];
+      aras_tp <= aras_tp_n;
+      for (int k=0;k<W;k++) if (cm[k] && (rb_br[ch[k]] || rb_jal[ch[k]] || rb_jalr[ch[k]])) begin
+        logic [RW-1:0] h; h = ch[k];
+        if (rb_tk[h]) begin
+          btb_v[rb_pc[h][10:2]] <= 1; btb_tag[rb_pc[h][10:2]] <= rb_pc[h][31:11];
+          btb_tgt[rb_pc[h][10:2]] <= rb_npc[h];
+          btb_k[rb_pc[h][10:2]] <= rb_br[h] ? 3'd0 : rb_ret[h] ? 3'd3 : rb_call[h] ? 3'd4 : rb_jal[h] ? 3'd1 : 3'd2;
+        end
+        if (rb_br[h]) begin
+          logic [13:0] gi; logic [11:0] bi; logic gc, bc;
+          gi = gidx(rb_pc[h], rb_gh[h]); bi = rb_pc[h][13:2];
+          gc = pht[gi][1] == rb_tk[h]; bc = bim[bi][1] == rb_tk[h];
+          if (rb_tk[h] && pht[gi] != 2'b11) pht[gi] <= pht[gi] + 1'b1;
+          if (!rb_tk[h] && pht[gi] != 2'b00) pht[gi] <= pht[gi] - 1'b1;
+          if (rb_tk[h] && bim[bi] != 2'b11) bim[bi] <= bim[bi] + 1'b1;
+          if (!rb_tk[h] && bim[bi] != 2'b00) bim[bi] <= bim[bi] - 1'b1;
+          if (gc && !bc && cho[bi] != 2'b11) cho[bi] <= cho[bi] + 1'b1;
+          if (bc && !gc && cho[bi] != 2'b00) cho[bi] <= cho[bi] - 1'b1;
+        end
+      end
+
+      // ---------- диспетчеризация ----------
+      for (int k=0;k<W;k++) if (k < nd) begin
+        logic [RW-1:0] r; dec_t d; logic [$clog2(NQ)-1:0] q; logic [LW-1:0] l;
+        d = dk[k]; r = rob_t + RW'(k); q = sq[k]; l = sl[k];
+        rb_done[r] <= d.noiq; rb_we[r] <= d.we; rb_mem[r] <= d.ld | d.st | d.amo; rb_st[r] <= d.st;
+        rb_amo[r] <= d.amo; rb_br[r] <= d.br; rb_jal[r] <= d.jal; rb_jalr[r] <= d.jalr; rb_fi[r] <= d.fencei;
+        rb_misp[r] <= 0; rb_tk[r] <= 0; rb_npc[r] <= dpn[k];
+        rb_pc[r] <= dpc[k]; rb_rd[r] <= d.rd; rb_pd[r] <= spd[k]; rb_stale[r] <= sst[k];
+        rb_gh[r] <= dgh[k]; rb_rtp[r] <= drtp[k];
+        rb_call[r] <= (d.jal | d.jalr) && (d.rd == 5'd1 || d.rd == 5'd5);
+        rb_ret[r]  <= d.jalr && d.rd == 5'd0 && (d.rs1 == 5'd1 || d.rs1 == 5'd5);
+        if (d.we) begin rat[d.rd] <= spd[k]; rdy[spd[k]] <= 1'b0; freev[spd[k]] <= 1'b0; end
+        if (d.br | d.jalr) begin
+          ck_v[sck[k]] <= 1; ck_rob[sck[k]] <= r;
+          for (int i=0;i<32;i++) ck_rat[sck[k]*32 + i] <= rak[k*32 + i];
+        end
+        if (!d.noiq) begin
+          iq_v[q] <= 1; iq_cls[q] <= (d.ld | d.st | d.amo) ? C_MEM : d.md ? C_MD : C_ALU;
+          iq_alu[q] <= d.alu; iq_asrc[q] <= d.asrc; iq_bimm[q] <= d.bimm; iq_f3[q] <= d.f3;
+          iq_imm[q] <= d.imm; iq_pc[q] <= dpc[k]; iq_pn[q] <= dpn[k];
+          iq_br[q] <= d.br; iq_jal[q] <= d.jal; iq_jalr[q] <= d.jalr; iq_st[q] <= d.st | d.amo;
+          iq_p1[q] <= sp1[k]; iq_p2[q] <= sp2[k]; iq_r1[q] <= sr1[k]; iq_r2[q] <= sr2[k];
+          iq_pd[q] <= spd[k]; iq_we[q] <= d.we; iq_rob[q] <= r; iq_lq[q] <= l; iq_ck[q] <= sck[k];
+        end
+        if (d.ld | d.st | d.amo) begin
+          lq_amo[l] <= d.amo; lq_aop[l] <= d.aop;
+          lq_st[l] <= d.st; lq_av[l] <= 0; lq_done[l] <= 0; lq_iss[l] <= 0; lq_we[l] <= d.we;
+          lq_f3[l] <= d.f3; lq_pd[l] <= spd[k]; lq_rob[l] <= r;
+        end
+      end
+      rob_t <= rob_t + RW'(nd);
+      rob_n <= rob_n + (RW+1)'(nd) - (RW+1)'(nc);
+      lq_t  <= lq_t + LW'(nmem_nd);
+      lq_n  <= lq_n + (LW+1)'(nmem_nd) - (LW+1)'(nm);
+      for (int i=0;i<NP;i++) if (freed[i]) freev[i] <= 1'b1;
+
+      // ---------- выборка ----------
+      begin
+        logic [FW:0] pop, push;
+        pop = dec_redir ? fq_n : (FW+1)'(nd);
+        push = 0;
+        if (dec_redir) begin
+          pcf <= dec_tgt; ghr <= dec_gh;
+        end else if (fetch_ok) begin
+          for (int k=0;k<W;k++) if (k < f_cnt) begin
+            fq_pc[fq_t + FW'(k)] <= pcf + 32'(4*k); fq_ir[fq_t + FW'(k)] <= imem_rdata[k*32 +: 32];
+            fq_pn[fq_t + FW'(k)] <= f_pn[k]; fq_gh[fq_t + FW'(k)] <= f_gh[k]; fq_rtp[fq_t + FW'(k)] <= ras_tp;
+          end
+          push = (FW+1)'(f_cnt);
+          pcf <= f_next; ghr <= ghr_n;
+          if (f_rk == 3'd4) begin ras_tp <= ras_tp + 1'b1; ras[ras_tp + 1'b1] <= f_rpc + 32'd4; end
+          else if (f_rk == 3'd3) ras_tp <= ras_tp - 1'b1;
+        end
+        if (dec_redir) begin fq_h <= 0; fq_t <= 0; fq_n <= 0; end
+        else begin fq_h <= fq_h + FW'(pop); fq_t <= fq_t + FW'(push); fq_n <= fq_n + push - pop; end
+      end
+
+      // ---------- раннее восстановление ----------
+      if (rec) begin
+        pcf <= rec_npc;
+        fq_h <= 0; fq_t <= 0; fq_n <= 0;
+        ghr <= rec_br ? {rb_gh[rec_rob][GH-2:0], rec_tk} : rb_gh[rec_rob];
+        ras_tp <= rb_rtp[rec_rob] + (rb_call[rec_rob] ? 3'd1 : rb_ret[rec_rob] ? 3'd7 : 3'd0);
+        if (rb_call[rec_rob]) ras[rb_rtp[rec_rob] + 3'd1] <= rb_pc[rec_rob] + 32'd4;
+        rob_t <= rec_rob + 1'b1;
+        rob_n <= {1'b0, rec_age} + 1'b1 - (RW+1)'(nc);
+        lq_t  <= lq_h + LW'(rec_lqn);
+        lq_n  <= rec_lqn - (LW+1)'(nm);
+        for (int i=0;i<32;i++) rat[i] <= ck_rat[rec_ck*32 + i];
+        for (int i=0;i<NP;i++) if (rec_free[i]) freev[i] <= 1'b1;
+        for (int i=0;i<NQ;i++) if (iq_v[i] && age_of(iq_rob[i]) > rec_age) iq_v[i] <= 0;
+        for (int i=0;i<NCK;i++) if (ck_v[i] && age_of(ck_rob[i]) > rec_age) ck_v[i] <= 0;
+        ck_v[rec_ck] <= 0;
+        for (int i=0;i<MUL_LAT;i++) if (m_v[i] && age_of(m_rob[i]) > rec_age) m_v[i] <= 0;
+        if (dv_busy && age_of(dv_rob) > rec_age) dv_busy <= 0;
+      end
+
+      // ---------- полный сброс (fence) — перекрывает всё ----------
+      if (flush) begin
+        pcf <= flush_pc;
+        ghr <= rb_br[fh] ? {rb_gh[fh][GH-2:0], rb_tk[fh]} : rb_gh[fh];
+        for (int i=0;i<8;i++) ras[i] <= aras_n[i];
+        ras_tp <= aras_tp_n;
+        fq_h <= 0; fq_t <= 0; fq_n <= 0;
+        rob_t <= rob_h + RW'(nc); rob_n <= 0;
+        lq_t <= lq_h + LW'(nm); lq_n <= 0;
+        for (int i=0;i<NQ;i++) iq_v[i] <= 0;
+        for (int i=0;i<MUL_LAT;i++) m_v[i] <= 0;
+        dv_busy <= 0;
+        for (int i=0;i<NCK;i++) ck_v[i] <= 0;
+        for (int i=0;i<32;i++) rat[i] <= arat_n[i];
+        freev <= ~used_n;
+        rdy <= '1;
+      end
+    end
+  end
+
+`ifndef SYNTHESIS
+  // ---------- счётчики ----------
+  longint st_cyc, st_br, st_misp, st_robfull, st_iqfull, st_lqfull, st_regfull, st_fqshort, st_icstall, st_ckfull, st_ret [0:W];
+  always_ff @(posedge clk) if (rst) begin
+    st_cyc<=0; st_br<=0; st_misp<=0; st_robfull<=0; st_iqfull<=0; st_lqfull<=0; st_regfull<=0; st_fqshort<=0; st_icstall<=0; st_ckfull<=0;
+    for (int i=0;i<=W;i++) st_ret[i] <= 0;
+  end else begin
+    int nb; nb = 0;
+    for (int k=0;k<W;k++) if (cm[k] && (rb_br[ch[k]] || rb_jalr[ch[k]])) nb++;
+    st_cyc <= st_cyc + 1; st_br <= st_br + nb; st_misp <= st_misp + rec + flush;
+    st_ret[nc] <= st_ret[nc] + 1;
+    if (nd < W && !flush && !rec) begin
+      if (fq_n < W) st_fqshort <= st_fqshort + 1;
+      else if (rob_n + RW'(W) > ROBCAP) st_robfull <= st_robfull + 1;
+      else if (iqfree < W) st_iqfull <= st_iqfull + 1;
+      else if ((NL - lq_n) < W) st_lqfull <= st_lqfull + 1;
+      else if (nfree < W) st_regfull <= st_regfull + 1;
+      else st_ckfull <= st_ckfull + 1;
+    end
+    if (!ic_ok) st_icstall <= st_icstall + 1;
+  end
+  final begin
+    $display("[hart %0d] тактов=%0d ветвлений=%0d ошибок предсказания=%0d (%.1f%%) | неполная выдача: выборка=%0d ROB=%0d IQ=%0d LSQ=%0d регистры=%0d прочее=%0d | I$ стоит=%0d",
+      HARTID, st_cyc, st_br, st_misp, 100.0*st_misp/(st_br+1), st_fqshort, st_robfull, st_iqfull, st_lqfull, st_regfull, st_ckfull, st_icstall);
+    $write("[hart %0d] отставлено за такт:", HARTID);
+    for (int i=0;i<=W;i++) $write(" %0d→%0d%%", i, 100*st_ret[i]/(st_cyc+1));
+    $display("");
+  end
+`endif
+endmodule

@@ -1,0 +1,6 @@
+build/
+__pycache__/
+build_tb.vvp
+syn/*.log
+syn/*_net.v
+layout-out/

@@ -1,0 +1,7 @@
+read_verilog -sv rtl/core_pipe.sv
+synth -top core_pipe -flatten
+dfflibmap -liberty ../tools/sky130/hd_tt.lib
+abc -liberty ../tools/sky130/hd_tt.lib
+opt_clean
+stat -liberty ../tools/sky130/hd_tt.lib
+write_verilog -noattr syn/core_pipe_net.v
