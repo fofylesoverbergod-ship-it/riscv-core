@@ -148,3 +148,43 @@ module dcache_data #(parameter SETS = 64, WAYS = 8, LB = 6) (
     end
   end
 endmodule
+
+// L1I с данными: 64 набора x 8 путей x 64 Б = 32 КБ, только чтение.
+// Строка берётся из памяти в момент промаха; fence.i стирает весь кэш (самоизменяющийся код).
+module icache_data #(parameter SETS = 64, WAYS = 8, LB = 6) (
+  input  logic        clk, rst,
+  input  logic [31:0] la, output logic h, output logic [31:0] r, output logic [511:0] line,
+  input  logic        fv, input logic [31:0] fa, input logic [31:0] ft, input logic [511:0] fd,
+  input  logic        inv_all,
+  output logic [31:0] misses
+);
+  localparam SB = $clog2(SETS);
+  logic                v   [0:SETS*WAYS-1];
+  logic [31-LB-SB:0]   tg  [0:SETS*WAYS-1];
+  logic [31:0]         rd  [0:SETS*WAYS-1];
+  logic [511:0]        dat [0:SETS*WAYS-1];
+  logic [$clog2(WAYS)-1:0] rr [0:SETS-1];
+  function automatic logic [SB-1:0] set_of(input logic [31:0] a); return a[LB+SB-1:LB]; endfunction
+  function automatic logic [31-LB-SB:0] tag_of(input logic [31:0] a); return a[31:LB+SB]; endfunction
+  always_comb begin
+    h = 0; r = 0; line = '0;
+    for (int w=0; w<WAYS; w++)
+      if (v[set_of(la)*WAYS+w] && tg[set_of(la)*WAYS+w]==tag_of(la)) begin h = 1; r = rd[set_of(la)*WAYS+w]; line = dat[set_of(la)*WAYS+w]; end
+  end
+  always_ff @(posedge clk) begin
+    if (rst || inv_all) begin
+      for (int i=0;i<SETS*WAYS;i++) v[i] <= 0;
+      if (rst) begin for (int i=0;i<SETS;i++) rr[i] <= 0; misses <= 0; end
+    end else if (fv) begin
+      logic hit; int vic; logic [SB-1:0] s;
+      s = set_of(fa); hit = 0; vic = -1;
+      for (int w=0; w<WAYS; w++) if (v[s*WAYS+w] && tg[s*WAYS+w]==tag_of(fa)) hit = 1;
+      if (!hit) begin
+        for (int w=WAYS-1; w>=0; w--) if (!v[s*WAYS+w]) vic = w;
+        if (vic < 0) begin vic = rr[s]; rr[s] <= rr[s] + 1'b1; end
+        v[s*WAYS+vic] <= 1; tg[s*WAYS+vic] <= tag_of(fa); rd[s*WAYS+vic] <= ft; dat[s*WAYS+vic] <= fd;
+        misses <= misses + 1;
+      end
+    end
+  end
+endmodule
