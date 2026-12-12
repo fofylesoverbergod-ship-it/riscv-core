@@ -3,7 +3,7 @@
 //   выборка, декодирование/переименование и отставка — W=4 команды за такт
 //   ROB 96 записей (массив 128, занятость ограничена 96), станция резервирования 32, LSQ 32, физрегистров 128
 //   порты: NA=3 ALU (все умеют переходы), MUL/DIV, 2 AGU, 1 загрузка из L1 за такт
-//   предсказание: BTB 512 + gshare 4096 + стек возвратов; раннее восстановление по 8 снимкам RAT
+//   предсказание: BTB 512 + гибрид (gshare 16K, бимодальный 4K, выбор) + стек возвратов; раннее восстановление по 16 снимкам RAT
 //   кэши L1I/L1D 32 КБ (модель задержек) + общий L2, атомарные LR/SC/AMO у головы ROB
 module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W = 4, parameter NA = 3) (
   input  logic        clk,
@@ -27,7 +27,13 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
 );
   localparam NP=128, PW=7, NR=128, RW=7, ROBCAP=96, NQ=32, NL=32, LW=5, NF=16, FW=4;
   localparam NG=2;                 // AGU-портов
-  localparam GH=14, NCK=16, CW=4;   // gshare 16K, бимодальный 4K, выбор 4K
+`ifdef SYNTHESIS
+  // для разводки: таблицы предсказателя меньше (в настоящем чипе они были бы блоками SRAM)
+  localparam GH=10, PB=10, CB=8, BB=6;
+`else
+  localparam GH=14, PB=14, CB=12, BB=9;   // gshare 16K, бимодальный 4K, выбор 4K, BTB 512
+`endif
+  localparam NCK=16, CW=4;
   localparam MUL_LAT=3, DIV_LAT=20;
   localparam L1_LAT=3, L2_LAT=15, MEM_LAT=180;
   localparam NWB = NA + 4;         // источников записи: ALU x NA, MUL, DIV, загрузка, атомарная
@@ -134,13 +140,13 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
 
   // ======================= состояние =======================
   logic [31:0] pcf, now;
-  logic        btb_v   [0:511];
-  logic [20:0] btb_tag [0:511];
-  logic [31:0] btb_tgt [0:511];
-  logic [2:0]  btb_k   [0:511];
-  logic [1:0]  pht     [0:16383];
-  logic [1:0]  bim     [0:4095];
-  logic [1:0]  cho     [0:4095];   // 1x — доверять gshare
+  logic        btb_v   [0:(1<<BB)-1];
+  logic [29-BB:0] btb_tag [0:(1<<BB)-1];
+  logic [31:0] btb_tgt [0:(1<<BB)-1];
+  logic [2:0]  btb_k   [0:(1<<BB)-1];
+  logic [1:0]  pht     [0:(1<<PB)-1];
+  logic [1:0]  bim     [0:(1<<CB)-1];
+  logic [1:0]  cho     [0:(1<<CB)-1];   // 1x — доверять gshare
   logic [GH-1:0] ghr;
   logic [31:0] ras [0:7], aras [0:7]; logic [2:0] ras_tp, aras_tp;
   // очередь выборки
@@ -207,13 +213,13 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
   // ======================= ВЫБОРКА =======================
   assign imem_addr = pcf;
   function automatic logic btb_hit(input logic [31:0] pc);
-    return btb_v[pc[10:2]] && btb_tag[pc[10:2]] == pc[31:11];
+    return btb_v[pc[BB+1:2]] && btb_tag[pc[BB+1:2]] == pc[31:BB+2];
   endfunction
-  function automatic logic [13:0] gidx(input logic [31:0] pc, input logic [GH-1:0] g);
-    return pc[15:2] ^ g;
+  function automatic logic [PB-1:0] gidx(input logic [31:0] pc, input logic [GH-1:0] g);
+    return pc[PB+1:2] ^ g;
   endfunction
   function automatic logic pred(input logic [31:0] pc, input logic [GH-1:0] g);
-    return cho[pc[13:2]][1] ? pht[gidx(pc, g)][1] : bim[pc[13:2]][1];
+    return cho[pc[CB+1:2]][1] ? pht[gidx(pc, g)][1] : bim[pc[CB+1:2]][1];
   endfunction
   logic [31:0] f_pn [0:W-1]; logic [GH-1:0] f_gh [0:W-1];
   logic [31:0] f_next; logic [3:0] f_cnt; logic [GH-1:0] ghr_n; logic [2:0] f_rk; logic [31:0] f_rpc;
@@ -224,9 +230,9 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
       pk = pcf + 32'(4*k);
       f_pn[k] = 0; f_gh[k] = g;
       if (!stop && ({1'b0, pcf[5:2]} + 5'(k)) < 5'd16) begin
-        hit = btb_hit(pk); kd = btb_k[pk[10:2]];
+        hit = btb_hit(pk); kd = btb_k[pk[BB+1:2]];
         tk  = hit && (kd != 3'd0 || pred(pk, g));
-        tgt = (kd == 3'd3) ? ras[ras_tp] : btb_tgt[pk[10:2]];
+        tgt = (kd == 3'd3) ? ras[ras_tp] : btb_tgt[pk[BB+1:2]];
         if (hit && kd == 3'd0) g = {g[GH-2:0], tk};
         if (tk) begin f_pn[k] = tgt; stop = 1; f_next = tgt; f_rk = kd; f_rpc = pk; end
         else begin f_pn[k] = pk + 32'd4; f_next = pk + 32'd4; end
@@ -239,10 +245,14 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
   logic ic_h, ic_h1u; logic [31:0] ic_r, ic_r1u;
   wire  ic_ok = ic_h && ic_r <= now;
   wire [31:0] ic_ft = now + (l2_hit[1] ? L2_LAT : MEM_LAT);
+`ifdef SYNTHESIS
+  assign ic_h = 1'b1; assign ic_r = 32'd0; assign stat_imiss = 32'd0;
+`else
   cache_tags #(.SETS(64), .WAYS(8), .LB(6)) icache(.clk(clk), .rst(rst),
     .la0(pcf), .h0(ic_h), .r0(ic_r), .la1(32'd0), .h1(ic_h1u), .r1(ic_r1u),
     .f0v(!ic_h), .f0a(pcf), .f0t(ic_ft), .f1v(1'b0), .f1a(32'd0), .f1t(32'd0),
     .iv(1'b0), .ia(32'd0), .misses(stat_imiss), .accesses_unused());
+`endif
   wire fetch_ok = (fq_n <= NF-W) && ic_ok;
 
   // ======================= ДЕКОД / ПЕРЕИМЕНОВАНИЕ =======================
@@ -377,10 +387,14 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
   logic dh0, dh1; logic [31:0] dr0, dr1;
   logic li_v; logic [LW-1:0] li_e; logic [31:0] li_rdy;
   logic df1v; logic [31:0] df1a, df1t;
+`ifdef SYNTHESIS
+  assign dh0 = 1'b1; assign dh1 = 1'b1; assign dr0 = 32'd0; assign dr1 = 32'd0; assign stat_dmiss = 32'd0;
+`else
   cache_tags #(.SETS(64), .WAYS(8), .LB(6)) dcache(.clk(clk), .rst(rst),
     .la0(lq_addr[li_e]), .h0(dh0), .r0(dr0), .la1(lq_addr[lq_h]), .h1(dh1), .r1(dr1),
     .f0v(li_v && !dh0), .f0a(lq_addr[li_e]), .f0t(li_rdy), .f1v(df1v), .f1a(df1a), .f1t(df1t),
     .iv(snoop_we), .ia(snoop_addr), .misses(stat_dmiss), .accesses_unused());
+`endif
 
   logic ld_v; logic [LW-1:0] ld_e; logic [31:0] ld_val;
   assign dmem_raddr = amo_go ? {lq_addr[lq_h][31:2], 2'b00} : {lq_addr[ld_e][31:2], 2'b00};
@@ -507,9 +521,9 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
       dv_busy <= 0; resv_v <= 0;
       for (int i=0;i<MUL_LAT;i++) m_v[i] <= 0;
       for (int i=0;i<NQ;i++) iq_v[i] <= 0;
-      for (int i=0;i<512;i++) btb_v[i] <= 0;
-      for (int i=0;i<16384;i++) pht[i] <= 2'b01;
-      for (int i=0;i<4096;i++) begin bim[i] <= 2'b01; cho[i] <= 2'b01; end
+      for (int i=0;i<(1<<BB);i++) btb_v[i] <= 0;
+      for (int i=0;i<(1<<PB);i++) pht[i] <= 2'b01;
+      for (int i=0;i<(1<<CB);i++) begin bim[i] <= 2'b01; cho[i] <= 2'b01; end
       ghr <= 0; ras_tp <= 0; aras_tp <= 0;
       for (int i=0;i<NCK;i++) ck_v[i] <= 0;
       for (int i=0;i<32;i++) begin rat[i] <= PW'(i); arat[i] <= PW'(i); end
@@ -560,13 +574,13 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
       for (int k=0;k<W;k++) if (cm[k] && (rb_br[ch[k]] || rb_jal[ch[k]] || rb_jalr[ch[k]])) begin
         logic [RW-1:0] h; h = ch[k];
         if (rb_tk[h]) begin
-          btb_v[rb_pc[h][10:2]] <= 1; btb_tag[rb_pc[h][10:2]] <= rb_pc[h][31:11];
-          btb_tgt[rb_pc[h][10:2]] <= rb_npc[h];
-          btb_k[rb_pc[h][10:2]] <= rb_br[h] ? 3'd0 : rb_ret[h] ? 3'd3 : rb_call[h] ? 3'd4 : rb_jal[h] ? 3'd1 : 3'd2;
+          btb_v[rb_pc[h][BB+1:2]] <= 1; btb_tag[rb_pc[h][BB+1:2]] <= rb_pc[h][31:BB+2];
+          btb_tgt[rb_pc[h][BB+1:2]] <= rb_npc[h];
+          btb_k[rb_pc[h][BB+1:2]] <= rb_br[h] ? 3'd0 : rb_ret[h] ? 3'd3 : rb_call[h] ? 3'd4 : rb_jal[h] ? 3'd1 : 3'd2;
         end
         if (rb_br[h]) begin
-          logic [13:0] gi; logic [11:0] bi; logic gc, bc;
-          gi = gidx(rb_pc[h], rb_gh[h]); bi = rb_pc[h][13:2];
+          logic [PB-1:0] gi; logic [CB-1:0] bi; logic gc, bc;
+          gi = gidx(rb_pc[h], rb_gh[h]); bi = rb_pc[h][CB+1:2];
           gc = pht[gi][1] == rb_tk[h]; bc = bim[bi][1] == rb_tk[h];
           if (rb_tk[h] && pht[gi] != 2'b11) pht[gi] <= pht[gi] + 1'b1;
           if (!rb_tk[h] && pht[gi] != 2'b00) pht[gi] <= pht[gi] - 1'b1;
