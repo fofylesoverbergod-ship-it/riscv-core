@@ -31,7 +31,9 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
   // для разводки: таблицы предсказателя меньше (в настоящем чипе они были бы блоками SRAM)
   localparam GH=10, PB=10, CB=8, BB=6;
 `else
-  localparam GH=14, PB=14, CB=12, BB=9;   // gshare 16K, бимодальный 4K, выбор 4K, BTB 512
+  // TAGE: бимодальная база 4K + 4 таблицы с метками по 1K, истории 6/14/32/64
+  `define TAGE
+  localparam GH=64, PB=14, CB=12, BB=9;
 `endif
   localparam NCK=16, CW=4;
   localparam MUL_LAT=3;   // деление — div_iter, 32 такта
@@ -207,12 +209,49 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
   function automatic logic btb_hit(input logic [31:0] pc);
     return btb_v[pc[BB+1:2]] && btb_tag[pc[BB+1:2]] == pc[31:BB+2];
   endfunction
+`ifdef TAGE
+  // ---------- TAGE ----------
+  localparam NT=4, TI=10, TT=9;
+  logic          t_v   [0:NT-1][0:(1<<TI)-1];
+  logic [2:0]    t_ctr [0:NT-1][0:(1<<TI)-1];   // 4..7 — «переход будет»
+  logic [TT-1:0] t_tag [0:NT-1][0:(1<<TI)-1];
+  logic [1:0]    t_u   [0:NT-1][0:(1<<TI)-1];   // полезность
+  logic [17:0]   t_tick;                         // периодический сброс полезности
+  function automatic int hlen(input int i);
+    case (i) 0: return 6; 1: return 14; 2: return 32; default: return 64; endcase
+  endfunction
+  function automatic logic [TI-1:0] fold_i(input logic [GH-1:0] h, input int len);
+    logic [TI-1:0] r; r = '0;
+    for (int b=0;b<GH;b++) if (b < len) r[b % TI] = r[b % TI] ^ h[b];
+    return r;
+  endfunction
+  function automatic logic [TT-1:0] fold_t(input logic [GH-1:0] h, input int len, input int w);
+    logic [TT-1:0] r; r = '0;
+    for (int b=0;b<GH;b++) if (b < len) r[b % w] = r[b % w] ^ h[b];
+    return r;
+  endfunction
+  function automatic logic [TI-1:0] tidx(input int i, input logic [31:0] pc, input logic [GH-1:0] h);
+    return pc[TI+1:2] ^ pc[2*TI+1:TI+2] ^ fold_i(h, hlen(i)) ^ TI'(i * 97);
+  endfunction
+  function automatic logic [TT-1:0] ttag(input int i, input logic [31:0] pc, input logic [GH-1:0] h);
+    return pc[TT+1:2] ^ fold_t(h, hlen(i), TT) ^ (fold_t(h, hlen(i), TT-1) << 1);
+  endfunction
+  function automatic logic thit(input int i, input logic [31:0] pc, input logic [GH-1:0] h);
+    return t_v[i][tidx(i, pc, h)] && t_tag[i][tidx(i, pc, h)] == ttag(i, pc, h);
+  endfunction
+  function automatic logic pred(input logic [31:0] pc, input logic [GH-1:0] g);
+    logic p; p = bim[pc[CB+1:2]][1];
+    for (int i=0;i<NT;i++) if (thit(i, pc, g)) p = t_ctr[i][tidx(i, pc, g)][2];
+    return p;
+  endfunction
+`else
   function automatic logic [PB-1:0] gidx(input logic [31:0] pc, input logic [GH-1:0] g);
     return pc[PB+1:2] ^ g;
   endfunction
   function automatic logic pred(input logic [31:0] pc, input logic [GH-1:0] g);
     return cho[pc[CB+1:2]][1] ? pht[gidx(pc, g)][1] : bim[pc[CB+1:2]][1];
   endfunction
+`endif
   logic [31:0] f_pn [0:W-1]; logic [GH-1:0] f_gh [0:W-1];
   logic [31:0] f_next; logic [3:0] f_cnt; logic [GH-1:0] ghr_n; logic [2:0] f_rk; logic [31:0] f_rpc;
   always_comb begin
@@ -518,6 +557,10 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
       for (int i=0;i<(1<<BB);i++) btb_v[i] <= 0;
       for (int i=0;i<(1<<PB);i++) pht[i] <= 2'b01;
       for (int i=0;i<(1<<CB);i++) begin bim[i] <= 2'b01; cho[i] <= 2'b01; end
+`ifdef TAGE
+      t_tick <= 0;
+      for (int i=0;i<NT;i++) for (int j=0;j<(1<<TI);j++) begin t_v[i][j] <= 0; t_u[i][j] <= 0; end
+`endif
       ghr <= 0; ras_tp <= 0; aras_tp <= 0;
       for (int i=0;i<NCK;i++) ck_v[i] <= 0;
       for (int i=0;i<32;i++) begin rat[i] <= PW'(i); arat[i] <= PW'(i); end
@@ -525,6 +568,10 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
       rdy <= '1;
     end else begin
       now <= now + 1;
+`ifdef TAGE
+      t_tick <= t_tick + 1'b1;
+      if (&t_tick) for (int i=0;i<NT;i++) for (int j=0;j<(1<<TI);j++) t_u[i][j] <= 2'd0;
+`endif
       // ---------- результаты ----------
       for (int k=0;k<NWB;k++) if (wv[k]) begin prf[wp[k]] <= wd[k]; rdy[wp[k]] <= 1'b1; end
       for (int n=0;n<NA;n++) if (va[n]) begin
@@ -571,6 +618,37 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
           btb_tgt[rb_pc[h][BB+1:2]] <= rb_npc[h];
           btb_k[rb_pc[h][BB+1:2]] <= rb_br[h] ? 3'd0 : rb_ret[h] ? 3'd3 : rb_call[h] ? 3'd4 : rb_jal[h] ? 3'd1 : 3'd2;
         end
+`ifdef TAGE
+        if (rb_br[h]) begin
+          logic [CB-1:0] bi; logic pp, ap, t, al; int prov;
+          logic [GH-1:0] g; logic [31:0] pc;
+          g = rb_gh[h]; pc = rb_pc[h]; t = rb_tk[h]; bi = pc[CB+1:2];
+          prov = -1; pp = bim[bi][1]; ap = pp;
+          for (int i=0;i<NT;i++) if (thit(i, pc, g)) begin ap = pp; pp = t_ctr[i][tidx(i, pc, g)][2]; prov = i; end
+          if (prov < 0) begin
+            if (t && bim[bi] != 2'b11) bim[bi] <= bim[bi] + 1'b1;
+            if (!t && bim[bi] != 2'b00) bim[bi] <= bim[bi] - 1'b1;
+          end else begin
+            logic [TI-1:0] pi; pi = tidx(prov, pc, g);
+            if (t && t_ctr[prov][pi] != 3'd7) t_ctr[prov][pi] <= t_ctr[prov][pi] + 1'b1;
+            if (!t && t_ctr[prov][pi] != 3'd0) t_ctr[prov][pi] <= t_ctr[prov][pi] - 1'b1;
+            if (pp != ap) begin
+              if (pp == t && t_u[prov][pi] != 2'd3) t_u[prov][pi] <= t_u[prov][pi] + 1'b1;
+              if (pp != t && t_u[prov][pi] != 2'd0) t_u[prov][pi] <= t_u[prov][pi] - 1'b1;
+            end
+          end
+          // ошибка — новая запись в таблице с более длинной историей
+          if (pp != t && prov < NT-1) begin
+            al = 0;
+            for (int j=0;j<NT;j++) if (j > prov && !al && t_u[j][tidx(j, pc, g)] == 2'd0) begin
+              al = 1;
+              t_v[j][tidx(j, pc, g)] <= 1; t_tag[j][tidx(j, pc, g)] <= ttag(j, pc, g);
+              t_ctr[j][tidx(j, pc, g)] <= t ? 3'd4 : 3'd3; t_u[j][tidx(j, pc, g)] <= 2'd0;
+            end
+            if (!al) for (int j=0;j<NT;j++) if (j > prov && t_u[j][tidx(j, pc, g)] != 2'd0) t_u[j][tidx(j, pc, g)] <= t_u[j][tidx(j, pc, g)] - 1'b1;
+          end
+        end
+`else
         if (rb_br[h]) begin
           logic [PB-1:0] gi; logic [CB-1:0] bi; logic gc, bc;
           gi = gidx(rb_pc[h], rb_gh[h]); bi = rb_pc[h][CB+1:2];
@@ -582,6 +660,7 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
           if (gc && !bc && cho[bi] != 2'b11) cho[bi] <= cho[bi] + 1'b1;
           if (bc && !gc && cho[bi] != 2'b00) cho[bi] <= cho[bi] - 1'b1;
         end
+`endif
       end
 
       // ---------- диспетчеризация ----------
