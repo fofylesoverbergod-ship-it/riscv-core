@@ -155,7 +155,7 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
   // ROB
   logic          rb_done [0:NR-1], rb_we [0:NR-1], rb_mem [0:NR-1], rb_st [0:NR-1], rb_amo [0:NR-1];
   logic          rb_br [0:NR-1], rb_jal [0:NR-1], rb_jalr [0:NR-1], rb_tk [0:NR-1], rb_misp [0:NR-1], rb_fi [0:NR-1];
-  logic          rb_call [0:NR-1], rb_ret [0:NR-1];
+  logic          rb_call [0:NR-1], rb_ret [0:NR-1], rb_rp [0:NR-1];   // rb_rp — загрузку надо повторить
   logic [31:0]   rb_pc [0:NR-1], rb_npc [0:NR-1];
   logic [4:0]    rb_rd [0:NR-1];
   logic [PW-1:0] rb_pd [0:NR-1], rb_stale [0:NR-1];
@@ -177,7 +177,9 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
   logic [RW-1:0] iq_rob [0:NQ-1];
   logic [LW-1:0] iq_lq [0:NQ-1];
   // очередь памяти
-  logic          lq_st [0:NL-1], lq_av [0:NL-1], lq_done [0:NL-1], lq_we [0:NL-1], lq_amo [0:NL-1], lq_iss [0:NL-1];
+  logic          lq_st [0:NL-1], lq_av [0:NL-1], lq_done [0:NL-1], lq_we [0:NL-1], lq_amo [0:NL-1], lq_iss [0:NL-1], lq_wt [0:NL-1];
+  logic [255:0]  wtab;            // загрузки, которые уже ловили на конфликте: ждут адреса сохранений
+  logic [15:0]   wt_tick;
   logic [4:0]    lq_aop [0:NL-1];
   logic [31:0]   lq_addr [0:NL-1], lq_data [0:NL-1], lq_rdy [0:NL-1];
   logic [2:0]    lq_f3 [0:NL-1];
@@ -432,14 +434,15 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
   logic ld_v; logic [LW-1:0] ld_e; logic [31:0] ld_val;
   assign dmem_raddr = amo_go ? {lq_addr[lq_h][31:2], 2'b00} : {lq_addr[ld_e][31:2], 2'b00};
   always_comb begin
-    logic stop, found, fi; logic [LW-1:0] p; logic [31:0] w, sh;
-    li_v = 0; li_e = 0; stop = 0; fi = 0;
+    logic stop, found, fi, unk; logic [LW-1:0] p; logic [31:0] w, sh;
+    li_v = 0; li_e = 0; stop = 0; fi = 0; unk = 0;
     for (int i=0;i<NL;i++) begin
       p = lq_h + LW'(i);
       if (i < lq_n && !stop && !fi) begin
         if (lq_amo[p]) stop = 1;
-        else if (lq_st[p]) begin if (!lq_av[p]) stop = 1; end
-        else if (lq_av[p] && !lq_done[p] && !lq_iss[p]) begin li_e = p; fi = 1; end
+        else if (lq_st[p]) begin if (!lq_av[p]) unk = 1; end
+        // загрузка обгоняет сохранения с неизвестным адресом, если её нет в таблице «осторожных»
+        else if (lq_av[p] && !lq_done[p] && !lq_iss[p] && !(unk && lq_wt[p])) begin li_e = p; fi = 1; end
       end
     end
     li_v = fi && !flush;
@@ -454,7 +457,7 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
     w = dmem_rdata;
     for (int i=0;i<NL;i++) begin
       p = lq_h + LW'(i);
-      if (i < lq_n && LW'(p - lq_h) < LW'(ld_e - lq_h) && lq_st[p] && lq_addr[p][31:2]==lq_addr[ld_e][31:2]) begin
+      if (i < lq_n && LW'(p - lq_h) < LW'(ld_e - lq_h) && lq_st[p] && lq_av[p] && lq_addr[p][31:2]==lq_addr[ld_e][31:2]) begin
         logic [31:0] sd; logic [3:0] sm; logic [1:0] o;
         o  = lq_addr[p][1:0];
         sd = lq_f3[p][1:0]==2'd0 ? {4{lq_data[p][7:0]}} : lq_f3[p][1:0]==2'd1 ? {2{lq_data[p][15:0]}} : lq_data[p];
@@ -506,7 +509,10 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
     for (int k=0;k<W;k++) begin
       ch[k] = rob_h + RW'(k);
       cm[k] = 0;
-      if (ok && RW'(k) < rob_n && rb_done[ch[k]] && !(rb_st[ch[k]] && nst >= 1)) begin
+      if (ok && RW'(k) < rob_n && rb_rp[ch[k]]) begin
+        // загрузка прочитала устаревшие данные: сброс и повтор с неё самой
+        flush = 1; fh = ch[k]; flush_pc = rb_pc[ch[k]]; ok = 0;
+      end else if (ok && RW'(k) < rob_n && rb_done[ch[k]] && !(rb_st[ch[k]] && nst >= 1)) begin
         cm[k] = 1; nc = nc + 1'b1;
         if (rb_st[ch[k]]) begin do_st = 1; sidx = lq_h + LW'(nmem); nst++; end
         if (rb_mem[ch[k]]) begin nmem++; nm = nm + 1'b1; end
@@ -561,7 +567,7 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
       t_tick <= 0;
       for (int i=0;i<NT;i++) for (int j=0;j<(1<<TI);j++) begin t_v[i][j] <= 0; t_u[i][j] <= 0; end
 `endif
-      ghr <= 0; ras_tp <= 0; aras_tp <= 0;
+      ghr <= 0; ras_tp <= 0; aras_tp <= 0; wtab <= '0; wt_tick <= 0;
       for (int i=0;i<NCK;i++) ck_v[i] <= 0;
       for (int i=0;i<32;i++) begin rat[i] <= PW'(i); arat[i] <= PW'(i); end
       for (int i=0;i<NP;i++) begin prf[i] <= 0; freev[i] <= (i >= 32); end
@@ -603,7 +609,17 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
       for (int n=0;n<NG;n++) if (vg[n]) begin
         iq_v[ig[n]] <= 0;
         lq_av[iq_lq[ig[n]]] <= 1; lq_addr[iq_lq[ig[n]]] <= prf[iq_p1[ig[n]]] + iq_imm[ig[n]]; lq_data[iq_lq[ig[n]]] <= prf[iq_p2[ig[n]]];
-        if (iq_st[ig[n]] && !lq_amo[iq_lq[ig[n]]]) rb_done[iq_rob[ig[n]]] <= 1;
+        if (iq_st[ig[n]] && !lq_amo[iq_lq[ig[n]]]) begin
+          logic [31:0] sa; logic [LW-1:0] p; logic [RW-1:0] sage;
+          rb_done[iq_rob[ig[n]]] <= 1;
+          // адрес сохранения стал известен: младшие загрузки, уже прочитавшие это слово, — на повтор
+          sa = prf[iq_p1[ig[n]]] + iq_imm[ig[n]]; sage = age_of(iq_rob[ig[n]]);
+          for (int i=0;i<NL;i++) begin
+            p = lq_h + LW'(i);
+            if (i < lq_n && !lq_st[p] && !lq_amo[p] && age_of(lq_rob[p]) > sage &&
+                (lq_done[p] || (ld_v && ld_e == p)) && lq_addr[p][31:2] == sa[31:2]) rb_rp[lq_rob[p]] <= 1;
+          end
+        end
       end
 
       // ---------- отставка ----------
@@ -669,7 +685,7 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
         d = dk[k]; r = rob_t + RW'(k); q = sq[k]; l = sl[k];
         rb_done[r] <= d.noiq; rb_we[r] <= d.we; rb_mem[r] <= d.ld | d.st | d.amo; rb_st[r] <= d.st;
         rb_amo[r] <= d.amo; rb_br[r] <= d.br; rb_jal[r] <= d.jal; rb_jalr[r] <= d.jalr; rb_fi[r] <= d.fencei;
-        rb_misp[r] <= 0; rb_tk[r] <= 0; rb_npc[r] <= dpn[k];
+        rb_misp[r] <= 0; rb_rp[r] <= 0; rb_tk[r] <= 0; rb_npc[r] <= dpn[k];
         rb_pc[r] <= dpc[k]; rb_rd[r] <= d.rd; rb_pd[r] <= spd[k]; rb_stale[r] <= sst[k];
         rb_gh[r] <= dgh[k]; rb_rtp[r] <= drtp[k];
         rb_call[r] <= (d.jal | d.jalr) && (d.rd == 5'd1 || d.rd == 5'd5);
@@ -689,7 +705,7 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
         end
         if (d.ld | d.st | d.amo) begin
           lq_amo[l] <= d.amo; lq_aop[l] <= d.aop;
-          lq_st[l] <= d.st; lq_av[l] <= 0; lq_done[l] <= 0; lq_iss[l] <= 0; lq_we[l] <= d.we;
+          lq_wt[l] <= wtab[dpc[k][9:2]]; lq_st[l] <= d.st; lq_av[l] <= 0; lq_done[l] <= 0; lq_iss[l] <= 0; lq_we[l] <= d.we;
           lq_f3[l] <= d.f3; lq_pd[l] <= spd[k]; lq_rob[l] <= r;
         end
       end
@@ -740,7 +756,12 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
         if (dv_busy && age_of(dv_rob) > rec_age) dv_busy <= 0;
       end
 
-      // ---------- полный сброс (fence) — перекрывает всё ----------
+      // ---------- таблица «осторожных» загрузок ----------
+      wt_tick <= wt_tick + 1'b1;
+      if (&wt_tick) wtab <= '0;
+      if (flush && rb_rp[fh]) wtab[rb_pc[fh][9:2]] <= 1'b1;
+
+      // ---------- полный сброс (fence, повтор загрузки) — перекрывает всё ----------
       if (flush) begin
         pcf <= flush_pc;
         ghr <= rb_br[fh] ? {rb_gh[fh][GH-2:0], rb_tk[fh]} : rb_gh[fh];
@@ -762,14 +783,14 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
 
 `ifndef SYNTHESIS
   // ---------- счётчики ----------
-  longint st_cyc, st_br, st_misp, st_robfull, st_iqfull, st_lqfull, st_regfull, st_fqshort, st_icstall, st_ckfull, st_ret [0:W];
+  longint st_replay, st_cyc, st_br, st_misp, st_robfull, st_iqfull, st_lqfull, st_regfull, st_fqshort, st_icstall, st_ckfull, st_ret [0:W];
   always_ff @(posedge clk) if (rst) begin
-    st_cyc<=0; st_br<=0; st_misp<=0; st_robfull<=0; st_iqfull<=0; st_lqfull<=0; st_regfull<=0; st_fqshort<=0; st_icstall<=0; st_ckfull<=0;
+    st_replay<=0; st_cyc<=0; st_br<=0; st_misp<=0; st_robfull<=0; st_iqfull<=0; st_lqfull<=0; st_regfull<=0; st_fqshort<=0; st_icstall<=0; st_ckfull<=0;
     for (int i=0;i<=W;i++) st_ret[i] <= 0;
   end else begin
     int nb; nb = 0;
     for (int k=0;k<W;k++) if (cm[k] && (rb_br[ch[k]] || rb_jalr[ch[k]])) nb++;
-    st_cyc <= st_cyc + 1; st_br <= st_br + nb; st_misp <= st_misp + rec + flush;
+    st_cyc <= st_cyc + 1; st_br <= st_br + nb; st_misp <= st_misp + rec + (flush && !rb_rp[fh]); st_replay <= st_replay + (flush && rb_rp[fh]);
     st_ret[nc] <= st_ret[nc] + 1;
     if (nd < W && !flush && !rec) begin
       if (fq_n < W) st_fqshort <= st_fqshort + 1;
@@ -784,6 +805,7 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
   final begin
     $display("[hart %0d] тактов=%0d ветвлений=%0d ошибок предсказания=%0d (%.1f%%) | неполная выдача: выборка=%0d ROB=%0d IQ=%0d LSQ=%0d регистры=%0d прочее=%0d | I$ стоит=%0d",
       HARTID, st_cyc, st_br, st_misp, 100.0*st_misp/(st_br+1), st_fqshort, st_robfull, st_iqfull, st_lqfull, st_regfull, st_ckfull, st_icstall);
+    $display("[hart %0d] повторов загрузок=%0d", HARTID, st_replay);
     $write("[hart %0d] отставлено за такт:", HARTID);
     for (int i=0;i<=W;i++) $write(" %0d→%0d%%", i, 100*st_ret[i]/(st_cyc+1));
     $display("");
