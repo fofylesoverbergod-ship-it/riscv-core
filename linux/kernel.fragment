@@ -1,0 +1,38 @@
+# Поверх rv32_defconfig: ядро под RV32IMA без C и FPU, одно ядро, консоль через SBI, без лишних подсистем
+CONFIG_ARCH_RV32I=y
+# CONFIG_RISCV_ISA_C is not set
+# CONFIG_FPU is not set
+# CONFIG_SMP is not set
+# CONFIG_RISCV_ISA_V is not set
+# CONFIG_RISCV_ISA_ZICBOM is not set
+# CONFIG_RISCV_ISA_ZICBOZ is not set
+# CONFIG_RISCV_ISA_ZBB is not set
+# CONFIG_RISCV_ISA_SVNAPOT is not set
+# CONFIG_RISCV_ISA_SVPBMT is not set
+# CONFIG_ERRATA_SIFIVE is not set
+# CONFIG_ERRATA_THEAD is not set
+CONFIG_RISCV_SBI_V01=y
+CONFIG_HVC_RISCV_SBI=y
+CONFIG_SERIAL_EARLYCON_RISCV_SBI=y
+CONFIG_PRINTK_TIME=y
+CONFIG_BLK_DEV_INITRD=y
+# CONFIG_MODULES is not set
+# CONFIG_NET is not set
+# CONFIG_PCI is not set
+# CONFIG_DRM is not set
+# CONFIG_SOUND is not set
+# CONFIG_USB_SUPPORT is not set
+# CONFIG_VIRTIO_MENU is not set
+# CONFIG_MMC is not set
+# CONFIG_SCSI is not set
+# CONFIG_ATA is not set
+# CONFIG_MTD is not set
+# CONFIG_INPUT is not set
+# CONFIG_EFI is not set
+# CONFIG_HW_RANDOM is not set
+# CONFIG_I2C is not set
+# CONFIG_SPI is not set
+# CONFIG_NETWORK_FILESYSTEMS is not set
+# CONFIG_FB is not set
+# CONFIG_SECURITY is not set
+# CONFIG_DEBUG_INFO is not set

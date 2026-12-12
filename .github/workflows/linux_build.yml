@@ -1,0 +1,43 @@
+# Сборка Linux под core_ooo4: buildroot (glibc, busybox), ядро 6.6 под RV32IMA без C/FPU, OpenSBI fw_payload с вшитым DTB.
+name: linux_build
+on:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v4
+      - name: место на диске
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          df -h /
+      - name: зависимости
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y device-tree-compiler build-essential libncurses-dev rsync bc cpio unzip file wget python3
+      - name: DTB
+        run: dtc -I dts -O dtb -o "$PWD/linux/duo.dtb" linux/duo.dts
+      - name: buildroot
+        run: |
+          git clone --depth 1 -b 2025.02.x https://github.com/buildroot/buildroot.git br
+          sed "s|@ROOT@|$PWD|g" linux/br_defconfig > br/configs/duo_defconfig
+          make -C br duo_defconfig
+          set -o pipefail
+          make -C br -j"$(nproc)" > build.log 2>&1 || { tail -300 build.log; exit 1; }
+          tail -50 build.log
+          ls -la br/output/images
+      - name: артефакты
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-images
+          path: |
+            br/output/images/fw_payload.bin
+            br/output/images/fw_payload.elf
+            br/output/images/Image
+            linux/duo.dtb
+            build.log
+            br/output/build/linux-6.6.63/.config
+            br/output/build/linux-6.6.63/System.map
+          if-no-files-found: warn

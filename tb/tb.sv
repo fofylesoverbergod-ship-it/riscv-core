@@ -43,7 +43,7 @@ module tb;
   assign wbv[1] = 0; assign psd[1] = '0; assign pmd[1] = '0; assign pid[1] = '0; assign wbd[1] = '0; assign wba[1] = 0;
   assign dla0[1] = 0; assign dla1[1] = 0; assign ila[1] = 0; assign pqa[1] = 0; assign pqp[1] = 0; assign pq2a[1] = 0; assign pq2p[1] = 0; assign pwa[1] = 0;
 `endif
-  always_comb for (int c=0;c<2;c++) mtip[c] = cyc >= longint'(mtcmp[c]);
+  always_comb for (int c=0;c<2;c++) mtip[c] = 64'(cyc) >= mtcmp[c];
   function automatic logic [31:0] rdmux(input logic [31:0] a);
     case (a)
       CYCLE, MTIME: return cyc[31:0];

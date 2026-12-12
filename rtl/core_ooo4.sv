@@ -599,8 +599,7 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
   logic dhc; logic [31:0] ddc;            // данные L1D для завершающейся загрузки
   logic ld_v, ld_nack; logic [LW-1:0] ld_e; logic [31:0] ld_val;
   logic su_v; logic [31:0] su_a;          // своя запись в L1D (сохранение или AMO)
-  // всё, что не 0x1xxxxxxx (устройства), кэшируется
-  function automatic logic cacheable(input logic [31:0] a); return a[31:28] != 4'h1; endfunction
+  function automatic logic cacheable(input logic [31:0] a); return a[31:28] != 4'h1 && a[31:24] != 8'h02; endfunction   // 0x1xxxxxxx и 0x02xxxxxx (CLINT) — устройства
   // ядро 1 уступает шину ядру 0: свой запрос в строку, которую ядро 0 трогает в этом такте, — повтор
   function automatic logic bus_conf(input logic [31:0] a);
     return HARTID != 0 && ((o_gs_v && o_gs_a[31:6] == a[31:6]) || (o_gm_v && o_gm_a[31:6] == a[31:6]));
