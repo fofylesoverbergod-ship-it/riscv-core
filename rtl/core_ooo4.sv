@@ -11,6 +11,8 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
   input  logic        rst,
   output logic [31:0] imem_addr,
   input  logic [W*32-1:0] imem_rdata,    // W слов начиная с pc
+  output logic [31:0] pw_addr,           // обход таблиц страниц: адрес PTE
+  input  logic [31:0] pw_mem,            //   слово из памяти (поверх — своя грязная строка L1D)
   output logic [31:0] dmem_raddr,
   input  logic [31:0] dmem_rdata,
   output logic [31:0] dmem_waddr,
@@ -183,6 +185,8 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
 
   // ======================= состояние =======================
   logic [31:0] pcf, now;
+  localparam NTLB = 32, TB = 5, PWLAT = 6;   // MMU: записей TLB, тактов на уровень обхода
+  logic [TB:0] it; logic f_fault, f_trok, f_dead; logic [31:0] pcp;
   logic        btb_v   [0:(1<<BB)-1];
   logic [29-BB:0] btb_tag [0:(1<<BB)-1];
   logic [31:0] btb_tgt [0:(1<<BB)-1];
@@ -193,7 +197,7 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
   logic [GH-1:0] ghr;
   logic [31:0] ras [0:7], aras [0:7]; logic [2:0] ras_tp, aras_tp;
   // очередь выборки
-  logic [31:0]   fq_pc [0:NF-1], fq_ir [0:NF-1], fq_pn [0:NF-1];
+  logic [31:0]   fq_pc [0:NF-1], fq_ir [0:NF-1], fq_pn [0:NF-1]; logic fq_pf [0:NF-1];   // fq_pf: ошибка страницы при выборке
   logic [GH-1:0] fq_gh [0:NF-1];
   logic [2:0]    fq_rtp [0:NF-1];
   logic [FW-1:0] fq_h, fq_t; logic [FW:0] fq_n;
@@ -276,7 +280,7 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
   endfunction
 
   // ======================= ВЫБОРКА =======================
-  assign imem_addr = pcf;
+  assign imem_addr = pcp;
   function automatic logic btb_hit(input logic [31:0] pc);
     return btb_v[pc[BB+1:2]] && btb_tag[pc[BB+1:2]] == pc[31:BB+2];
   endfunction
@@ -347,7 +351,7 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
   logic ic_h, ic_h1u; logic [31:0] ic_r, ic_r1u;
   wire  ic_ok = ic_h && ic_r <= now;
   wire [31:0] ic_ft = now + (l2_hit[1] ? L2_LAT : MEM_LAT);
-  assign il_addr = {pcf[31:6], 6'd0};
+  assign il_addr = {pcp[31:6], 6'd0};
   logic [W*32-1:0] fw;                    // W слов выборки: из строки L1I (в синтезе — прямо из памяти команд)
   logic ic_inv;                           // fence.i у отставки — стереть L1I
   logic po_m; logic [511:0] po_d;         // своя грязная строка в L1D для выборки команд
@@ -357,11 +361,11 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
 `else
   logic [511:0] ic_line;
   icache_data #(.SETS(64), .WAYS(8), .LB(6)) icache(.clk(clk), .rst(rst),
-    .la(pcf), .h(ic_h), .r(ic_r), .line(ic_line),
-    .fv(!ic_h), .fa(pcf), .ft(ic_ft), .fd(po_m ? po_d : il_data), .inv_all(ic_inv), .misses(stat_imiss));
+    .la(pcp), .h(ic_h), .r(ic_r), .line(ic_line),
+    .fv(!ic_h && f_trok && !f_fault && !f_dead), .fa(pcp), .ft(ic_ft), .fd(po_m ? po_d : il_data), .inv_all(ic_inv), .misses(stat_imiss));
   always_comb for (int k=0;k<W;k++) fw[k*32 +: 32] = ic_line[{pcf[5:2] + 4'(k), 5'd0} +: 32];
 `endif
-  wire fetch_ok = (fq_n <= NF-W) && ic_ok;
+  wire fetch_ok = (fq_n <= NF-W) && !f_dead && f_trok && (f_fault || ic_ok);
 
   // ======================= ДЕКОД / ПЕРЕИМЕНОВАНИЕ =======================
   dec_t          dk [0:W-1];
@@ -403,7 +407,8 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
     logic [PW-1:0] fpl [0:W-1]; logic [$clog2(NQ)-1:0] iql [0:W-1]; logic [CW-1:0] ckl [0:W-1];
     int nfp, niq, nckf, cwe, ciq, cmem, cck; logic ok, seen_mis;
     for (int k=0;k<W;k++) begin
-      dk[k]  = decode(fq_ir[fq_h + FW'(k)]); dir[k] = fq_ir[fq_h + FW'(k)];
+      dk[k]  = decode(fq_pf[fq_h + FW'(k)] ? 32'h00000073 : fq_ir[fq_h + FW'(k)]); dir[k] = fq_ir[fq_h + FW'(k)];
+      if (fq_pf[fq_h + FW'(k)]) dk[k].ecode = 4'd12;                    // ошибка страницы при выборке
       dpc[k] = fq_pc[fq_h + FW'(k)]; dpn[k] = fq_pn[fq_h + FW'(k)];
       dgh[k] = fq_gh[fq_h + FW'(k)]; drtp[k] = fq_rtp[fq_h + FW'(k)];
       dcn[k] = dk[k].jal ? dpc[k] + dk[k].imm : dpc[k] + 32'd4;
@@ -487,6 +492,68 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
     r = oldest(mm, ag); im = r[$clog2(NQ)-1:0]; vm = r[$clog2(NQ)] && !flush;
   end
 
+  // ======================= MMU: Sv32 =======================
+  // общий TLB (полностью ассоциативный), аппаратный обход таблиц; биты A/D — по схеме Svade:
+  // A=0 или запись при D=0 — ошибка страницы, биты ставит ОС (аппаратная запись в PTE со спекулятивного пути недопустима)
+  logic            tl_v [0:NTLB-1], tl_mega [0:NTLB-1];
+  logic [19:0]     tl_vpn [0:NTLB-1], tl_ppn [0:NTLB-1];
+  logic [7:0]      tl_p [0:NTLB-1];          // D A G U X W R V
+  logic [TB-1:0]   tl_rr;                    // замена по кругу
+  logic            pf_v; logic [19:0] pf_vpn; // последний обход кончился ошибкой: эта страница — ошибка страницы
+  logic [1:0]      pw_st; logic [31:0] pw_va; logic [7:0] pw_cnt; logic [31:0] pw_a;
+  logic            pw_m; logic [511:0] pw_d;
+  logic            tlb_flush;
+  function automatic logic [TB:0] tlb_look(input logic [31:0] va);
+    logic [TB:0] r; r = '0;
+    for (int i=0;i<NTLB;i++)
+      if (tl_v[i] && (tl_mega[i] ? tl_vpn[i][19:10] == va[31:22] : tl_vpn[i] == va[31:12])) r = {1'b1, TB'(i)};
+    return r;
+  endfunction
+  function automatic logic [31:0] tlb_pa(input logic [TB-1:0] i, input logic [31:0] va);
+    return tl_mega[i] ? {tl_ppn[i][19:10], va[21:0]} : {tl_ppn[i], va[11:0]};
+  endfunction
+  // kind: 0 выборка, 1 чтение, 2 запись; pv: действующий режим
+  function automatic logic pg_fault(input logic [7:0] p, input logic [1:0] kind, input logic [1:0] pv);
+    logic f; f = !p[6];                                                   // A=0
+    if (kind == 2'd0) f = f || !p[3];
+    if (kind == 2'd1) f = f || !(p[1] || (cs_mxr && p[3]));
+    if (kind == 2'd2) f = f || !p[2] || !p[7];                            // W, D
+    if (pv == 2'd0 && !p[4]) f = 1;                                       // U-режим — только U-страницы
+    if (pv == 2'd1 && p[4] && (kind == 2'd0 || !cs_sum)) f = 1;           // S-режим и U-страница
+    return f;
+  endfunction
+  function automatic logic pf_hit(input logic [31:0] va); return pf_v && pf_vpn == va[31:12]; endfunction
+  wire [1:0] d_priv = cs_mprv ? cs_mpp : cs_priv;
+  wire xl_f = cs_satp[31] && cs_priv != 2'd3;
+  wire xl_d = cs_satp[31] && d_priv != 2'd3;
+  // выборка
+  always_comb begin
+    it = tlb_look(pcf);
+    f_fault = xl_f && (pf_hit(pcf) || (it[TB] && pg_fault(tl_p[it[TB-1:0]], 2'd0, cs_priv)));
+    f_trok  = !xl_f || it[TB] || pf_hit(pcf);
+    pcp     = xl_f ? tlb_pa(it[TB-1:0], pcf) : pcf;
+  end
+  // данные (на AGU)
+  logic [TB:0] dt [0:NG-1]; logic d_wait [0:NG-1], d_flt [0:NG-1], d_wr [0:NG-1]; logic [31:0] d_ea [0:NG-1], d_pa [0:NG-1];
+  always_comb for (int n=0;n<NG;n++) begin
+    logic mis;
+    d_ea[n] = prf[iq_p1[ig[n]]] + iq_imm[ig[n]];
+    mis = (iq_f3[ig[n]][1:0] == 2'd2 && d_ea[n][1:0] != 2'd0) || (iq_f3[ig[n]][1:0] == 2'd1 && d_ea[n][0]);
+    d_wr[n] = iq_st[ig[n]] && !(lq_amo[iq_lq[ig[n]]] && lq_aop[iq_lq[ig[n]]] == 5'b00010);   // LR — чтение
+    dt[n] = tlb_look(d_ea[n]);
+    d_wait[n] = xl_d && !mis && !dt[n][TB] && !pf_hit(d_ea[n]);
+    d_flt[n]  = xl_d && !mis && (pf_hit(d_ea[n]) || (dt[n][TB] && pg_fault(tl_p[dt[n][TB-1:0]], d_wr[n] ? 2'd2 : 2'd1, d_priv)));
+    d_pa[n]   = xl_d ? tlb_pa(dt[n][TB-1:0], d_ea[n]) : d_ea[n];
+  end
+  // запрос обхода: сначала самая старая операция с памятью, потом выборка
+  logic pw_req; logic [31:0] pw_rva;
+  always_comb begin
+    pw_req = 0; pw_rva = 0;
+    for (int n=NG-1;n>=0;n--) if (vg[n] && d_wait[n]) begin pw_req = 1; pw_rva = d_ea[n]; end
+    if (!pw_req && xl_f && !f_trok && !f_dead) begin pw_req = 1; pw_rva = pcf; end
+  end
+  assign pw_addr = pw_a;
+  wire [31:0] pw_word = pw_m ? pw_d[{pw_a[5:2], 5'd0} +: 32] : pw_mem;
   logic [31:0] xr [0:NA-1], xnpc [0:NA-1]; logic xtk [0:NA-1], xmis [0:NA-1];
   always_comb begin
     for (int n=0;n<NA;n++) begin
@@ -553,6 +620,7 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
   assign dl0_v = 0; assign dl1_v = 0; assign ps_hit = 0; assign ps_m = 0; assign pm_m = 0; assign pi_m = 0;
   assign ps_d = '0; assign pm_d = '0; assign pi_d = '0; assign wb_v = 0; assign wb_a = 0; assign wb_d = '0;
   assign pq_addr = 0; assign pq_pend = 0; assign pq2_addr = 0; assign pq2_pend = 0;
+  assign pw_m = 0; assign pw_d = '0;
 `else
   localparam WBC = 1;                     // L1D с обратной записью, MESI
 
@@ -574,7 +642,7 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
     .sv(su_v), .sa(dmem_waddr), .sd(dmem_wdata), .sm(st_strb),
     .gs_v(o_gs_v), .gs_a(o_gs_a), .ps_hit(ps_hit), .ps_m(ps_m), .ps_d(ps_d),
     .gm_v(o_gm_v), .gm_a(o_gm_a), .pm_m(pm_m), .pm_d(pm_d),
-    .pi_a(o_if_a), .pi_m(pi_m), .pi_d(pi_d), .po_a(il_addr), .po_m(po_m), .po_d(po_d),
+    .pi_a(o_if_a), .pi_m(pi_m), .pi_d(pi_d), .po_a(il_addr), .po_m(po_m), .po_d(po_d), .pw_a(pw_a), .pw_m(pw_m), .pw_d(pw_d),
     .wb_v(wb_v), .wb_a(wb_a), .wb_d(wb_d), .now(now), .pq_a(o_pq_a), .pq_pend(pq_pend), .pq2_a(o_pq2_a), .pq2_pend(pq2_pend), .misses(stat_dmiss));
 `endif
 
@@ -736,7 +804,7 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
   always_comb begin
     logic ok; int nst, nmem;
     ok = 1; nst = 0; nmem = 0; nc = 0; nm = 0; flush = 0; flush_pc = 0; do_st = 0; sidx = lq_h; fh = rob_h;
-    trap_go = 0; csr_go = 0; mret_go = 0; sret_go = 0; trap_s = 0; trap_cause = 0; trap_tval = 0; ic_inv = 0;
+    tlb_flush = 0; trap_go = 0; csr_go = 0; mret_go = 0; sret_go = 0; trap_s = 0; trap_cause = 0; trap_tval = 0; ic_inv = 0;
     for (int i=0;i<32;i++) arat_n[i] = arat[i];
     for (int i=0;i<8;i++) aras_n[i] = aras[i];
     aras_tp_n = aras_tp; freed = '0;
@@ -764,6 +832,7 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
             if (rb_tval[ch[0]] == 32'h30200073) begin mret_go = 1; flush_pc = cs_mepc; end
             else if (rb_tval[ch[0]] == 32'h10200073) begin sret_go = 1; flush_pc = cs_sepc; end
             else begin csr_go = cr_csr; flush_pc = rb_pc[ch[0]] + 32'd4; end
+            tlb_flush = (!cr_csr && cr_ir[31:25] == 7'b0001001) || (cr_csr && cr_wr && cr_a == 12'h180);
             if (rb_we[ch[0]]) begin arat_n[rb_rd[ch[0]]] = rb_pd[ch[0]]; freed[rb_stale[ch[0]]] = 1'b1; end
           end
         end
@@ -805,8 +874,8 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
     else if (amo_go && amo_wr) begin df1v = 1; df1a = lq_addr[lq_h]; end
     else begin df1v = do_st; df1a = lq_addr[sidx]; end
     df1t = now + (l2_hit[2] ? L2_LAT : MEM_LAT);
-    l2_qa = {df1a, pcf, lq_addr[li_e]};
-    l2_qv = {df1v, !ic_h, li_v && !dh0};
+    l2_qa = {df1a, pcp, lq_addr[li_e]};
+    l2_qv = {df1v, !ic_h && f_trok && !f_fault, li_v && !dh0};
   end
 
   always_comb begin
@@ -850,6 +919,8 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
       cs_tvm <= 0; cs_tw <= 0; cs_tsr <= 0; cs_ssie <= 0; cs_stie <= 0; cs_seie <= 0; cs_ssip <= 0; cs_stip <= 0; cs_seip <= 0;
       cs_medeleg <= 0; cs_mideleg <= 0; cs_stvec <= 0; cs_sepc <= 0; cs_scause <= 0; cs_stval <= 0; cs_sscratch <= 0; cs_satp <= 0;
       cs_mcen <= 0; cs_scen <= 0;
+      for (int i=0;i<NTLB;i++) tl_v[i] <= 0;
+      tl_rr <= 0; pf_v <= 0; pw_st <= 0; pw_cnt <= 0; pw_a <= 0; pw_va <= 0; f_dead <= 0;
       for (int i=0;i<NCK;i++) ck_v[i] <= 0;
       for (int i=0;i<32;i++) begin rat[i] <= PW'(i); arat[i] <= PW'(i); end
       for (int i=0;i<NP;i++) begin prf[i] <= 0; freev[i] <= (i >= 32); end
@@ -891,26 +962,56 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
         if (!iq_f3[im][2]) begin m_v[0] <= 1; m_we[0] <= iq_we[im]; m_pd[0] <= iq_pd[im]; m_rob[0] <= iq_rob[im]; m_res[0] <= md_res; end
         else begin dv_busy <= 1; dv_we <= iq_we[im]; dv_pd <= iq_pd[im]; dv_rob <= iq_rob[im]; end
       end
-      for (int n=0;n<NG;n++) if (vg[n]) begin
+      // промах TLB: операция остаётся в IQ, пока обход не заполнит TLB
+      for (int n=0;n<NG;n++) if (vg[n] && !d_wait[n]) begin
         iq_v[ig[n]] <= 0;
         begin
-          logic [31:0] ea; ea = prf[iq_p1[ig[n]]] + iq_imm[ig[n]];
+          logic [31:0] ea; ea = d_ea[n];
           if ((iq_f3[ig[n]][1:0] == 2'd2 && ea[1:0] != 2'd0) || (iq_f3[ig[n]][1:0] == 2'd1 && ea[0])) begin
             // невыровненный доступ — ловушка при отставке; в память не идёт
             rb_exc[iq_rob[ig[n]]] <= 1; rb_cause[iq_rob[ig[n]]] <= iq_st[ig[n]] ? 4'd6 : 4'd4; rb_tval[iq_rob[ig[n]]] <= ea;
+          end else if (d_flt[n]) begin
+            // ошибка страницы: 13 — чтение, 15 — запись/AMO
+            rb_exc[iq_rob[ig[n]]] <= 1; rb_cause[iq_rob[ig[n]]] <= d_wr[n] ? 4'd15 : 4'd13; rb_tval[iq_rob[ig[n]]] <= ea;
           end else lq_av[iq_lq[ig[n]]] <= 1;
         end
-        lq_addr[iq_lq[ig[n]]] <= prf[iq_p1[ig[n]]] + iq_imm[ig[n]]; lq_data[iq_lq[ig[n]]] <= prf[iq_p2[ig[n]]];
+        lq_addr[iq_lq[ig[n]]] <= d_pa[n]; lq_data[iq_lq[ig[n]]] <= prf[iq_p2[ig[n]]];
         if (iq_st[ig[n]] && !lq_amo[iq_lq[ig[n]]]) begin
           logic [31:0] sa; logic [LW-1:0] p; logic [RW-1:0] sage;
           rb_done[iq_rob[ig[n]]] <= 1;
           // адрес сохранения стал известен: младшие загрузки, уже прочитавшие это слово, — на повтор
-          sa = prf[iq_p1[ig[n]]] + iq_imm[ig[n]]; sage = age_of(iq_rob[ig[n]]);
+          sa = d_pa[n]; sage = age_of(iq_rob[ig[n]]);
           for (int i=0;i<NL;i++)
             if (lval[i] && !lq_st[i] && !lq_amo[i] && age_of(lq_rob[i]) > sage &&
                 (lq_done[i] || (ld_v && ld_e == LW'(i))) && lq_addr[i][31:2] == sa[31:2]) rb_rp[lq_rob[i]] <= 1;
         end
       end
+
+      // ---------- обход таблиц страниц ----------
+      if (flush || tlb_flush) begin
+        pw_st <= 0; pf_v <= 0;
+        if (tlb_flush) for (int i=0;i<NTLB;i++) tl_v[i] <= 0;
+      end else case (pw_st)
+        2'd0: if (pw_req) begin
+          pw_va <= pw_rva; pw_st <= 2'd1; pw_cnt <= PWLAT;
+          pw_a <= {cs_satp[19:0], 12'd0} | {20'd0, pw_rva[31:22], 2'b00};
+        end
+        2'd1, 2'd2: if (pw_cnt != 0) pw_cnt <= pw_cnt - 1'b1; else begin
+          logic [31:0] e; e = pw_word;
+          if (!e[0] || (!e[1] && e[2])) begin pf_v <= 1; pf_vpn <= pw_va[31:12]; pw_st <= 0; end         // V=0 или W без R
+          else if (e[1] || e[3]) begin                                                                  // лист
+            if (pw_st == 2'd1 && e[19:10] != 10'd0) begin pf_v <= 1; pf_vpn <= pw_va[31:12]; end       // мегастраница не выровнена
+            else begin
+              tl_v[tl_rr] <= 1; tl_mega[tl_rr] <= pw_st == 2'd1; tl_vpn[tl_rr] <= pw_va[31:12];
+              tl_ppn[tl_rr] <= e[29:10]; tl_p[tl_rr] <= e[7:0]; tl_rr <= tl_rr + 1'b1;
+            end
+            pw_st <= 0;
+          end else if (pw_st == 2'd1) begin                                                             // указатель на уровень 0
+            pw_a <= {e[29:10], 12'd0} | {20'd0, pw_va[21:12], 2'b00}; pw_st <= 2'd2; pw_cnt <= PWLAT;
+          end else begin pf_v <= 1; pf_vpn <= pw_va[31:12]; pw_st <= 0; end                             // указатель на уровне 0
+        end
+        default: pw_st <= 0;
+      endcase
 
       // ---------- машинный режим ----------
       cs_mcycle <= cs_mcycle + 1; cs_minstret <= cs_minstret + 64'(nc);
@@ -936,7 +1037,7 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
           12'h142: cs_scause <= cr_new;
           12'h143: cs_stval <= cr_new;
           12'h144: if (cs_mideleg[1]) cs_ssip <= cr_new[1];
-          12'h180: if (!cr_new[31]) cs_satp <= cr_new;         // пока без MMU: принимается только Bare
+          12'h180: cs_satp <= {cr_new[31], 9'd0, cr_new[21:0]};   // Sv32 или Bare; ASID не храним (TLB сбрасывается при записи)
           12'h305: cs_mtvec <= {cr_new[31:2], 2'b00};
           12'h340: cs_mscratch <= cr_new;
           12'h341: cs_mepc <= {cr_new[31:2], 2'b00};
@@ -1028,7 +1129,7 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
         rb_misp[r] <= 0; rb_rp[r] <= 0; rb_tk[r] <= 0; rb_npc[r] <= dpn[k];
         rb_pc[r] <= dpc[k]; rb_rd[r] <= d.rd; rb_pd[r] <= spd[k]; rb_stale[r] <= sst[k];
         rb_gh[r] <= dgh[k]; rb_rtp[r] <= drtp[k];
-        rb_sys[r] <= d.sys; rb_exc[r] <= d.exc; rb_cause[r] <= d.ecode; rb_tval[r] <= (d.sys || d.ecode == 4'd2) ? dir[k] : 32'd0; rb_p1[r] <= sp1[k];
+        rb_sys[r] <= d.sys; rb_exc[r] <= d.exc; rb_cause[r] <= d.ecode; rb_tval[r] <= (d.sys || d.ecode == 4'd2) ? dir[k] : d.ecode == 4'd12 ? dpc[k] : 32'd0; rb_p1[r] <= sp1[k];
         rb_call[r] <= (d.jal | d.jalr) && (d.rd == 5'd1 || d.rd == 5'd5);
         rb_ret[r]  <= d.jalr && d.rd == 5'd0 && (d.rs1 == 5'd1 || d.rs1 == 5'd5);
         if (d.we) begin rat[d.rd] <= spd[k]; rdy[spd[k]] <= 1'b0; freev[spd[k]] <= 1'b0; end
@@ -1061,9 +1162,15 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
         pop = dec_redir ? fq_n : (FW+1)'(nd);
         push = 0;
         if (dec_redir) begin
-          pcf <= dec_tgt; ghr <= dec_gh;
+          pcf <= dec_tgt; ghr <= dec_gh; f_dead <= 0;
+        end else if (fetch_ok && f_fault) begin
+          // ошибка страницы: одна запись-ловушка, дальше выборка стоит до перенаправления
+          fq_pc[fq_t] <= pcf; fq_ir[fq_t] <= 32'd0; fq_pf[fq_t] <= 1; fq_pn[fq_t] <= pcf + 32'd4;
+          fq_gh[fq_t] <= ghr; fq_rtp[fq_t] <= ras_tp;
+          push = 1; f_dead <= 1;
         end else if (fetch_ok) begin
           for (int k=0;k<W;k++) if (k < f_cnt) begin
+            fq_pf[fq_t + FW'(k)] <= 0;
             fq_pc[fq_t + FW'(k)] <= pcf + 32'(4*k); fq_ir[fq_t + FW'(k)] <= fw[k*32 +: 32];
             fq_pn[fq_t + FW'(k)] <= f_pn[k]; fq_gh[fq_t + FW'(k)] <= f_gh[k]; fq_rtp[fq_t + FW'(k)] <= ras_tp;
           end
@@ -1082,7 +1189,7 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
         rq_v <= 1; rq_rob <= det_rob; rq_ck <= det_ck; rq_npc <= det_npc; rq_tk <= det_tk; rq_br <= det_br;
       end else rq_v <= 0;
       if (rec) begin
-        pcf <= rec_npc;
+        pcf <= rec_npc; f_dead <= 0;
         fq_h <= 0; fq_t <= 0; fq_n <= 0;
         ghr <= rec_br ? {rb_gh[rec_rob][GH-2:0], rec_tk} : rb_gh[rec_rob];
         ras_tp <= rb_rtp[rec_rob] + (rb_call[rec_rob] ? 3'd1 : rb_ret[rec_rob] ? 3'd7 : 3'd0);
@@ -1107,7 +1214,7 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
 
       // ---------- полный сброс (fence, повтор загрузки) — перекрывает всё ----------
       if (flush) begin
-        pcf <= flush_pc;
+        pcf <= flush_pc; f_dead <= 0;
         ghr <= rb_br[fh] ? {rb_gh[fh][GH-2:0], rb_tk[fh]} : rb_gh[fh];
         for (int i=0;i<8;i++) ras[i] <= aras_n[i];
         ras_tp <= aras_tp_n;
@@ -1129,6 +1236,13 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
   end
 
 
+`ifdef VMDBG
+  always @(posedge clk) if (!rst) begin
+    if (trap_go || mret_go || sret_go || tlb_flush) $display("t=%0d pc=%h trap=%0d cause=%h tval=%h s=%0d mret=%0d sret=%0d tlbfl=%0d priv=%0d satp=%h", now, rb_pc[rob_h], trap_go, trap_cause, trap_tval, trap_s, mret_go, sret_go, tlb_flush, cs_priv, cs_satp);
+    if (pw_st != 0 && pw_cnt == 0) $display("t=%0d walk st=%0d va=%h a=%h pte=%h m=%0d", now, pw_st, pw_va, pw_a, pw_word, pw_m);
+    for (int k=0;k<W;k++) if (cm[k] && rb_mem[ch[k]]) $display("t=%0d commit mem pc=%h", now, rb_pc[ch[k]]);
+  end
+`endif
 `ifdef MESIDBG
   always @(posedge clk) if (!rst && HARTID == 1 && now > 250000 && now < 250040)
     $display("t=%0d h1 head ld=%0d av=%0d iss=%0d done=%0d rdy=%0d a=%h | li_v=%0d li_e=%0d lq_h=%0d dh0=%0d dl0_v=%0d dl1_v=%0d conf=%0d | ld_v=%0d nack=%0d ld_e=%0d dhc=%0d | o_gs=%0d %h o_gm=%0d %h amo=%0d fl=%0d",

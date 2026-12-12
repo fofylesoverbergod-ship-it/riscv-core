@@ -15,7 +15,7 @@ module tb;
 `ifdef W4
   `define CORE core_ooo4
   `define LINE(a) {mem[a[19:2]+18'd15], mem[a[19:2]+18'd14], mem[a[19:2]+18'd13], mem[a[19:2]+18'd12], mem[a[19:2]+18'd11], mem[a[19:2]+18'd10], mem[a[19:2]+18'd9], mem[a[19:2]+18'd8], mem[a[19:2]+18'd7], mem[a[19:2]+18'd6], mem[a[19:2]+18'd5], mem[a[19:2]+18'd4], mem[a[19:2]+18'd3], mem[a[19:2]+18'd2], mem[a[19:2]+18'd1], mem[a[19:2]]}
-  `define IRQ(c) , .irq_timer(mtip[c]), .irq_soft(1'b0), .dl0_addr(dla0[c]), .dl1_addr(dla1[c]), .dl0_data(psm[1-c] ? psd[1-c] : `LINE(dla0[c])), .dl1_data(pmm[1-c] ? pmd[1-c] : `LINE(dla1[c])), .il_addr(ila[c]), .il_data(pim[1-c] ? pid[1-c] : `LINE(ila[c])), .dl0_v(dv0[c]), .dl1_v(dv1[c]), .dl0_sh(psh[1-c]), .o_gs_v(dv0[1-c]), .o_gs_a(dla0[1-c]), .o_gm_v(dv1[1-c]), .o_gm_a(dla1[1-c]), .o_if_a(ila[1-c]), .ps_hit(psh[c]), .ps_m(psm[c]), .pm_m(pmm[c]), .pi_m(pim[c]), .ps_d(psd[c]), .pm_d(pmd[c]), .pi_d(pid[c]), .wb_v(wbv[c]), .wb_a(wba[c]), .wb_d(wbd[c]), .pq_addr(pqa[c]), .o_pend(pqp[1-c]), .o_pq_a(pqa[1-c]), .pq_pend(pqp[c]), .pq2_addr(pq2a[c]), .o_pend2(pq2p[1-c]), .o_pq2_a(pq2a[1-c]), .pq2_pend(pq2p[c])
+  `define IRQ(c) , .irq_timer(mtip[c]), .irq_soft(1'b0), .dl0_addr(dla0[c]), .dl1_addr(dla1[c]), .dl0_data(psm[1-c] ? psd[1-c] : `LINE(dla0[c])), .dl1_data(pmm[1-c] ? pmd[1-c] : `LINE(dla1[c])), .il_addr(ila[c]), .il_data(pim[1-c] ? pid[1-c] : `LINE(ila[c])), .dl0_v(dv0[c]), .dl1_v(dv1[c]), .dl0_sh(psh[1-c]), .o_gs_v(dv0[1-c]), .o_gs_a(dla0[1-c]), .o_gm_v(dv1[1-c]), .o_gm_a(dla1[1-c]), .o_if_a(ila[1-c]), .ps_hit(psh[c]), .ps_m(psm[c]), .pm_m(pmm[c]), .pi_m(pim[c]), .ps_d(psd[c]), .pm_d(pmd[c]), .pi_d(pid[c]), .wb_v(wbv[c]), .wb_a(wba[c]), .wb_d(wbd[c]), .pq_addr(pqa[c]), .o_pend(pqp[1-c]), .o_pq_a(pqa[1-c]), .pq_pend(pqp[c]), .pq2_addr(pq2a[c]), .o_pend2(pq2p[1-c]), .o_pq2_a(pq2a[1-c]), .pq2_pend(pq2p[c]), .pw_addr(pwa[c]), .pw_mem(mem[pwa[c][19:2]])
   `define IMEM(a) {mem[a[19:2]+18'd3], mem[a[19:2]+18'd2], mem[a[19:2]+18'd1], mem[a[19:2]]}
 `else
   `define CORE core_ooo
@@ -37,11 +37,11 @@ module tb;
   logic [31:0] dla0 [0:1], dla1 [0:1], ila [0:1];
   // шина MESI между L1D двух ядер (у одиночного ядра сосед «пустой»)
   logic dv0 [0:1], dv1 [0:1], psh [0:1], psm [0:1], pmm [0:1], pim [0:1], wbv [0:1];
-  logic [511:0] psd [0:1], pmd [0:1], pid [0:1], wbd [0:1]; logic [31:0] wba [0:1], pqa [0:1], pq2a [0:1]; logic pqp [0:1], pq2p [0:1];
+  logic [511:0] psd [0:1], pmd [0:1], pid [0:1], wbd [0:1]; logic [31:0] wba [0:1], pqa [0:1], pq2a [0:1], pwa [0:1]; logic pqp [0:1], pq2p [0:1];
 `ifndef DUO
   assign dv0[1] = 0; assign dv1[1] = 0; assign psh[1] = 0; assign psm[1] = 0; assign pmm[1] = 0; assign pim[1] = 0;
   assign wbv[1] = 0; assign psd[1] = '0; assign pmd[1] = '0; assign pid[1] = '0; assign wbd[1] = '0; assign wba[1] = 0;
-  assign dla0[1] = 0; assign dla1[1] = 0; assign ila[1] = 0; assign pqa[1] = 0; assign pqp[1] = 0; assign pq2a[1] = 0; assign pq2p[1] = 0;
+  assign dla0[1] = 0; assign dla1[1] = 0; assign ila[1] = 0; assign pqa[1] = 0; assign pqp[1] = 0; assign pq2a[1] = 0; assign pq2p[1] = 0; assign pwa[1] = 0;
 `endif
   always_comb for (int c=0;c<2;c++) mtip[c] = cyc >= longint'(mtcmp[c]);
   function automatic logic [31:0] rdmux(input logic [31:0] a);
