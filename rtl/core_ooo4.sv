@@ -39,6 +39,13 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
   output logic        ps_hit, ps_m, pm_m, pi_m,
   output logic [511:0] ps_d, pm_d, pi_d,
   output logic        wb_v, output logic [31:0] wb_a, output logic [511:0] wb_d,
+  // гарантия продвижения: адрес, на который я хочу GetM (pq_addr), и ответ соседа «строка у меня в пути» (o_pend);
+  // сосед спрашивает меня о своём адресе (o_pq_a) — отвечаю pq_pend
+  output logic [31:0] pq_addr, input logic o_pend,
+  input  logic [31:0] o_pq_a, output logic pq_pend,
+  // то же для GetS (загрузка, идущая в кэш): чтение тоже не отбирает у соседа строку в пути
+  output logic [31:0] pq2_addr, input logic o_pend2,
+  input  logic [31:0] o_pq2_a, output logic pq2_pend,
   // подгрузка строк L1I
   output logic [31:0] il_addr,
   input  logic [511:0] il_data
@@ -484,6 +491,10 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
   function automatic logic bus_conf(input logic [31:0] a);
     return HARTID != 0 && ((o_gs_v && o_gs_a[31:6] == a[31:6]) || (o_gm_v && o_gm_a[31:6] == a[31:6]));
   endfunction
+  // запись в строку, которая у соседа ещё в пути, — подождать (pq_addr — самая старая запись: AMO у головы или первое сохранение в LSQ)
+  function automatic logic gm_wait(input logic [31:0] a);
+    return o_pend && pq_addr[31:6] == a[31:6];
+  endfunction
   logic dh1w; logic [31:0] dd1;           // строка для AMO у головы: есть ли право записи, слово данных
   logic [3:0] st_strb;
   assign dl0_addr = {lq_addr[li_e][31:6], 6'd0};
@@ -494,10 +505,19 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
   assign dhc = 1'b1; assign ddc = dmem_rdata; assign dh1w = 1'b1; assign dd1 = dmem_rdata;
   assign dl0_v = 0; assign dl1_v = 0; assign ps_hit = 0; assign ps_m = 0; assign pm_m = 0; assign pi_m = 0;
   assign ps_d = '0; assign pm_d = '0; assign pi_d = '0; assign wb_v = 0; assign wb_a = 0; assign wb_d = '0;
+  assign pq_addr = 0; assign pq_pend = 0; assign pq2_addr = 0; assign pq2_pend = 0;
 `else
   localparam WBC = 1;                     // L1D с обратной записью, MESI
-  assign dl1_v = df1v && cacheable(df1a) && !bus_conf(df1a);
-  assign dl0_v = li_v && !dh0 && cacheable(lq_addr[li_e]) && !dl1_v && !bus_conf(lq_addr[li_e]);
+  always_comb begin
+    logic f; logic [LW-1:0] best;
+    f = 0; best = '1; pq_addr = lq_addr[lq_h];
+    // первое сохранение в LSQ (в порядке программы); AMO у головы ROB — важнее
+    for (int i=0;i<NL;i++) if (lval[i] && lq_st[i] && (!f || lrel[i] < best)) begin best = lrel[i]; f = 1; pq_addr = lq_addr[i]; end
+    if (rob_n >= 1 && rb_amo[rob_h]) pq_addr = lq_addr[lq_h];
+  end
+  assign dl1_v = df1v && cacheable(df1a) && !bus_conf(df1a) && !gm_wait(df1a);
+  assign pq2_addr = lq_addr[li_e];
+  assign dl0_v = li_v && !dh0 && cacheable(lq_addr[li_e]) && !dl1_v && !bus_conf(lq_addr[li_e]) && !o_pend2;
   dcache_mesi #(.SETS(64), .WAYS(8), .LB(6)) dcache(.clk(clk), .rst(rst),
     .la0(lq_addr[li_e]), .h0(dh0), .r0(dr0), .la1(lq_addr[lq_h]), .h1(dh1), .h1w(dh1w), .r1(dr1), .d1(dd1),
     .lc(lq_addr[ld_e]), .hc(dhc), .dc(ddc),
@@ -507,7 +527,7 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
     .gs_v(o_gs_v), .gs_a(o_gs_a), .ps_hit(ps_hit), .ps_m(ps_m), .ps_d(ps_d),
     .gm_v(o_gm_v), .gm_a(o_gm_a), .pm_m(pm_m), .pm_d(pm_d),
     .pi_a(o_if_a), .pi_m(pi_m), .pi_d(pi_d), .po_a(il_addr), .po_m(po_m), .po_d(po_d),
-    .wb_v(wb_v), .wb_a(wb_a), .wb_d(wb_d), .misses(stat_dmiss));
+    .wb_v(wb_v), .wb_a(wb_a), .wb_d(wb_d), .now(now), .pq_a(o_pq_a), .pq_pend(pq_pend), .pq2_a(o_pq2_a), .pq2_pend(pq2_pend), .misses(stat_dmiss));
 `endif
 
   assign dmem_raddr = amo_go ? {lq_addr[lq_h][31:2], 2'b00} : {lq_addr[ld_e][31:2], 2'b00};
@@ -571,7 +591,7 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
   always_comb begin
     logic [31:0] o, b; o = WBC ? dd1 : dmem_rdata; b = lq_data[lq_h];
     amo_cand = !flush && rob_n >= 1 && rb_amo[rob_h] && !rb_done[rob_h] && lq_n >= 1 && lq_amo[lq_h] && lq_av[lq_h] && !amo_block;
-    amo_go = amo_cand && dh1 && dh1w && dr1 <= now && !bus_conf(lq_addr[lq_h]);
+    amo_go = amo_cand && dh1 && dh1w && dr1 <= now && !bus_conf(lq_addr[lq_h]) && !(WBC && gm_wait(lq_addr[lq_h]));
     amo_wr = 1; amo_rd = o; amo_new = b;
     case (lq_aop[lq_h])
       5'b00010: amo_wr = 0;
@@ -660,7 +680,7 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
       end else if (ok && RW'(k) < rob_n && rb_rp[ch[k]]) begin
         // загрузка прочитала устаревшие данные: сброс и повтор с неё самой
         flush = 1; fh = ch[k]; flush_pc = rb_pc[ch[k]]; ok = 0;
-      end else if (ok && RW'(k) < rob_n && rb_done[ch[k]] && !(rb_st[ch[k]] && (nst >= 1 || bus_conf(lq_addr[lq_h + LW'(nmem)])))) begin
+      end else if (ok && RW'(k) < rob_n && rb_done[ch[k]] && !(rb_st[ch[k]] && (nst >= 1 || bus_conf(lq_addr[lq_h + LW'(nmem)]) || (WBC && cacheable(lq_addr[lq_h + LW'(nmem)]) && gm_wait(lq_addr[lq_h + LW'(nmem)]))))) begin
         cm[k] = 1; nc = nc + 1'b1;
         if (rb_st[ch[k]]) begin do_st = 1; sidx = lq_h + LW'(nmem); nst++; end
         if (rb_mem[ch[k]]) begin nmem++; nm = nm + 1'b1; end
@@ -980,6 +1000,13 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
     end
   end
 
+
+`ifdef MESIDBG
+  always @(posedge clk) if (!rst && HARTID == 1 && now > 250000 && now < 250040)
+    $display("t=%0d h1 head ld=%0d av=%0d iss=%0d done=%0d rdy=%0d a=%h | li_v=%0d li_e=%0d lq_h=%0d dh0=%0d dl0_v=%0d dl1_v=%0d conf=%0d | ld_v=%0d nack=%0d ld_e=%0d dhc=%0d | o_gs=%0d %h o_gm=%0d %h amo=%0d fl=%0d",
+      now, rb_mem[rob_h] && !rb_st[rob_h], lq_av[lq_h], lq_iss[lq_h], lq_done[lq_h], lq_rdy[lq_h], lq_addr[lq_h], li_v, li_e, lq_h, dh0, dl0_v, dl1_v, bus_conf(lq_addr[li_e]),
+      ld_v, ld_nack, ld_e, dhc, o_gs_v, o_gs_a, o_gm_v, o_gm_a, rb_amo[rob_h], flush);
+`endif
 `ifndef SYNTHESIS
   // ---------- счётчики ----------
   longint zl_noaddr, zl_wait, zl_inflt, zl_miss, z_empty, z_ld, z_st, z_md, z_alu, z_br, z_oth, st_replay, st_cyc, st_br, st_misp, st_robfull, st_iqfull, st_lqfull, st_regfull, st_fqshort, st_icstall, st_ckfull, st_ret [0:W];

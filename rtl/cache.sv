@@ -209,9 +209,12 @@ module dcache_mesi #(parameter SETS = 64, WAYS = 8, LB = 6) (
   input  logic [31:0] pi_a, output logic pi_m, output logic [511:0] pi_d,     // выборка команд соседа (без смены состояния)
   input  logic [31:0] po_a, output logic po_m, output logic [511:0] po_d,     // своя выборка команд
   output logic        wb_v, output logic [31:0] wb_a, output logic [511:0] wb_d,
+  // гарантия продвижения: строка ещё в пути (или только что пришла) — отдавать её на запись соседу нельзя
+  input  logic [31:0] now, input logic [31:0] pq_a, output logic pq_pend, input logic [31:0] pq2_a, output logic pq2_pend,
   output logic [31:0] misses
 );
   localparam SB = $clog2(SETS), WB = LB - 2;
+  localparam HOLD = 8;                    // тактов после прихода строки, пока её не отбирают
   logic [1:0]          st  [0:SETS*WAYS-1];
   logic [31-LB-SB:0]   tg  [0:SETS*WAYS-1];
   logic [31:0]         rd  [0:SETS*WAYS-1];
@@ -248,6 +251,10 @@ module dcache_mesi #(parameter SETS = 64, WAYS = 8, LB = 6) (
     w = way_of(gm_a); if (gm_v && w >= 0) begin i = set_of(gm_a)*WAYS+w; pm_m = st[i] == 2'd3; pm_d = dat[i]; end
     w = way_of(pi_a); if (w >= 0) begin i = set_of(pi_a)*WAYS+w; pi_m = st[i] == 2'd3; pi_d = dat[i]; end
     w = way_of(po_a); if (w >= 0) begin i = set_of(po_a)*WAYS+w; po_m = st[i] == 2'd3; po_d = dat[i]; end
+    pq_pend = 0;
+    w = way_of(pq_a); if (w >= 0) pq_pend = rd[set_of(pq_a)*WAYS+w] + HOLD > now;
+    pq2_pend = 0;
+    w = way_of(pq2_a); if (w >= 0) pq2_pend = rd[set_of(pq2_a)*WAYS+w] + HOLD > now;
     // заполнение и жертва
     fv = f1v || f0v; fa = f1v ? f1a : f0a; ft = f1v ? f1t : f0t; fd = f1v ? fd1 : fd0;
     fst = f1v ? 2'd3 : (f0sh ? 2'd1 : 2'd2);
