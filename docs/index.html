@@ -50,7 +50,7 @@ ul{padding-inline-start:1.2em;margin:8px 0}li{margin:6px 0;max-width:70ch}
 </head>
 <body>
 <main>
-<h1>Duo-RV: два внеочерёдных ядра RISC-V шириной 4 — 6,80 CoreMark на МГц на ядро</h1>
+<h1>Duo-RV: два внеочерёдных ядра RISC-V шириной 4 — 7,80 CoreMark на МГц на ядро</h1>
 <p class="lede">Процессор, написанный за одну ночь на SystemVerilog и проверенный в симуляции. По устройству он повторяет идеи Core 2 Duo: внеочерёдное исполнение, предсказание переходов, свои кэши L1 у каждого ядра и общий L2. Система команд — RISC-V, не x86. В кремнии его пока нет.</p>
 
 <nav class="scroll" aria-label="Разделы">
@@ -58,8 +58,8 @@ ul{padding-inline-start:1.2em;margin:8px 0}li{margin:6px 0;max-width:70ch}
 </nav>
 
 <div class="figs">
- <div class="fig hot"><b>6,80</b><span>CoreMark/МГц на ядро, оба ядра работают одновременно</span></div>
- <div class="fig"><b>1,97</b><span>команды за такт (IPC) на CoreMark, одно ядро</span></div>
+ <div class="fig hot"><b>7,80</b><span>CoreMark/МГц на ядро, оба ядра работают одновременно</span></div>
+ <div class="fig"><b>2,26</b><span>команды за такт (IPC) на CoreMark, одно ядро</span></div>
  <div class="fig"><b>60 / 60</b><span>официальных тестов RISC-V пройдено</span></div>
  <div class="fig"><b>4</b><span>команды за такт: выборка, декодирование и отставка, как у Core 2</span></div>
 </div>
@@ -112,7 +112,7 @@ ul{padding-inline-start:1.2em;margin:8px 0}li{margin:6px 0;max-width:70ch}
   <rect x="955" y="120" width="115" height="150"/>
  </g>
  <g fill="currentColor" text-anchor="middle" font-size="13">
-  <text x="85" y="146" font-weight="600" font-size="15">Выборка</text><text x="85" y="170">BTB 512</text><text x="85" y="190">гибрид 16K+4K</text><text x="85" y="210">стек возвратов 8</text><text x="85" y="230">L1 команд</text><text x="85" y="252">4 команды/такт</text>
+  <text x="85" y="146" font-weight="600" font-size="15">Выборка</text><text x="85" y="170">BTB 512</text><text x="85" y="190">TAGE, история 64</text><text x="85" y="210">стек возвратов 8</text><text x="85" y="230">L1 команд</text><text x="85" y="252">4 команды/такт</text>
   <text x="225" y="190" font-weight="600" font-size="15">Очередь</text><text x="225" y="210">16</text>
   <text x="370" y="146" font-weight="600" font-size="15">Декод и</text><text x="370" y="166" font-weight="600" font-size="15">переименование</text><text x="370" y="192">RAT 32 → 128</text><text x="370" y="212">16 снимков RAT</text><text x="370" y="232">свободные регистры</text><text x="370" y="252">4 команды/такт</text>
   <text x="550" y="108" font-weight="600" font-size="15">ROB 96</text><text x="550" y="128">порядок программы</text>
@@ -265,9 +265,12 @@ const steps=[
  ['Duo-ядра ширины 2, каждое',5.41,0],
  ['Ширина 4: 3 ALU, 2 AGU, ROB 96',6.72,0],
  ['+ гибридный предсказатель',6.86,0],
- ['Duo ширины 4: каждое из двух ядер',6.80,1]
+ ['Duo ширины 4, гибрид: каждое',6.80,0],
+ ['+ TAGE-предсказатель',7.61,0],
+ ['+ загрузки обгоняют сохранения, повтор',7.89,0],
+ ['Duo сейчас: каждое из двух ядер',7.80,1]
 ];
-const max=7.2;
+const max=8.4;
 document.getElementById('bars').innerHTML=steps.map(([t,v,h])=>`<div class="bar${h?' hot':''}"><div class="t">${t}</div><div class="w"><div class="f" style="width:${(v/max*100).toFixed(1)}%">${v.toFixed(2).replace('.',',')}</div></div></div>`).join('');
 const cmp=[
  ['Система команд','x86-64','RISC-V RV32IMA'],
@@ -280,7 +283,8 @@ const cmp=[
  ['L1 команд / данных','32 + 32 КБ, 8 путей','32 + 32 КБ, 8 путей'],
  ['Задержка L1 данных','3 такта','3 такта'],
  ['L2','6 МБ общий','общий, 15 тактов'],
- ['Предсказание переходов','гибридное, с историей','gshare 16K + бимодальный + выбор, стек возвратов'],
+ ['Предсказание переходов','гибридное, с историей','TAGE: база 4K + 4 таблицы с историей до 64, стек возвратов'],
+ ['Загрузки до адресов сохранений','обгоняют, предсказатель конфликтов (Smart Memory Access)','обгоняют, повтор при конфликте, таблица «осторожных»'],
  ['Синхронизация ядер','lock-префикс, MESI','LR/SC и AMO, snoop-инвалидация'],
  ['Частота','3,0 ГГц, 45 нм','только симуляция']
 ];

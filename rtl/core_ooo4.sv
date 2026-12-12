@@ -25,7 +25,12 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
   input  logic [2:0]  l2_hit,
   output logic [31:0] stat_dmiss, stat_imiss
 );
+`ifdef SYNTHESIS
+  // для разводки на бесплатном сервере GitHub (~7 ГБ памяти): ширина та же, окно меньше
+  localparam NP=96, PW=7, NR=64, RW=6, ROBCAP=64, NQ=16, NL=16, LW=4, NF=8, FW=3;
+`else
   localparam NP=128, PW=7, NR=128, RW=7, ROBCAP=96, NQ=32, NL=32, LW=5, NF=16, FW=4;
+`endif
   localparam NG=2;                 // AGU-портов
 `ifdef SYNTHESIS
   // для разводки: таблицы предсказателя меньше (в настоящем чипе они были бы блоками SRAM)
@@ -35,7 +40,11 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
   `define TAGE
   localparam GH=64, PB=14, CB=12, BB=9;
 `endif
+`ifdef SYNTHESIS
+  localparam NCK=8, CW=3;
+`else
   localparam NCK=16, CW=4;
+`endif
   localparam MUL_LAT=3;   // деление — div_iter, 32 такта
   localparam L1_LAT=3, L2_LAT=15, MEM_LAT=180;
   localparam NWB = NA + 4;         // источников записи: ALU x NA, MUL, DIV, загрузка, атомарная
