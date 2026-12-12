@@ -14,7 +14,8 @@ module tb;
   localparam MTIME = 32'h10000020, MTCMP = 32'h10000030;
 `ifdef W4
   `define CORE core_ooo4
-  `define IRQ(c) , .irq_timer(mtip[c]), .irq_soft(1'b0)
+  `define LINE(a) {mem[a[19:2]+18'd15], mem[a[19:2]+18'd14], mem[a[19:2]+18'd13], mem[a[19:2]+18'd12], mem[a[19:2]+18'd11], mem[a[19:2]+18'd10], mem[a[19:2]+18'd9], mem[a[19:2]+18'd8], mem[a[19:2]+18'd7], mem[a[19:2]+18'd6], mem[a[19:2]+18'd5], mem[a[19:2]+18'd4], mem[a[19:2]+18'd3], mem[a[19:2]+18'd2], mem[a[19:2]+18'd1], mem[a[19:2]]}
+  `define IRQ(c) , .irq_timer(mtip[c]), .irq_soft(1'b0), .dl0_addr(dla0[c]), .dl1_addr(dla1[c]), .dl0_data(`LINE(dla0[c])), .dl1_data(`LINE(dla1[c]))
   `define IMEM(a) {mem[a[19:2]+18'd3], mem[a[19:2]+18'd2], mem[a[19:2]+18'd1], mem[a[19:2]]}
 `else
   `define CORE core_ooo
@@ -33,6 +34,7 @@ module tb;
   // чтение данных — прямое выражение, чтобы симулятор видел изменения памяти
   logic [63:0] mtcmp [0:1] = '{64'hFFFFFFFF_FFFFFFFF, 64'hFFFFFFFF_FFFFFFFF};
   logic mtip [0:1];
+  logic [31:0] dla0 [0:1], dla1 [0:1];
   always_comb for (int c=0;c<2;c++) mtip[c] = cyc >= longint'(mtcmp[c]);
   function automatic logic [31:0] rdmux(input logic [31:0] a);
     case (a)

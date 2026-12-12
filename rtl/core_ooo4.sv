@@ -26,7 +26,10 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
   input  logic [2:0]  l2_hit,
   output logic [31:0] stat_dmiss, stat_imiss,
   input  logic        irq_timer,          // mip.MTIP: таймер CLINT (mtime >= mtimecmp)
-  input  logic        irq_soft            // mip.MSIP
+  input  logic        irq_soft,           // mip.MSIP
+  // подгрузка строк L1D: адрес строки -> её 64 байта из памяти (в том же такте)
+  output logic [31:0] dl0_addr, dl1_addr,
+  input  logic [511:0] dl0_data, dl1_data
 );
 `ifdef SYNTHESIS
   // для разводки на бесплатном сервере GitHub (~7 ГБ памяти): ширина та же, окно меньше
@@ -454,16 +457,26 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
   logic dh0, dh1; logic [31:0] dr0, dr1;
   logic li_v; logic [LW-1:0] li_e; logic [31:0] li_rdy;
   logic df1v; logic [31:0] df1a, df1t;
+  logic dhc; logic [31:0] ddc;            // данные L1D для завершающейся загрузки
+  logic ld_v, ld_nack; logic [LW-1:0] ld_e; logic [31:0] ld_val;
+  logic su_v; logic [31:0] su_a;          // своя запись в L1D (сохранение или AMO)
+  // всё, что не 0x1xxxxxxx (устройства), кэшируется
+  function automatic logic cacheable(input logic [31:0] a); return a[31:28] != 4'h1; endfunction
+  assign dl0_addr = {lq_addr[li_e][31:6], 6'd0};
+  assign dl1_addr = {df1a[31:6], 6'd0};
 `ifdef SYNTHESIS
   assign dh0 = 1'b1; assign dh1 = 1'b1; assign dr0 = 32'd0; assign dr1 = 32'd0; assign stat_dmiss = 32'd0;
+  assign dhc = 1'b1; assign ddc = dmem_rdata;
 `else
-  cache_tags #(.SETS(64), .WAYS(8), .LB(6)) dcache(.clk(clk), .rst(rst),
+  dcache_data #(.SETS(64), .WAYS(8), .LB(6)) dcache(.clk(clk), .rst(rst),
     .la0(lq_addr[li_e]), .h0(dh0), .r0(dr0), .la1(lq_addr[lq_h]), .h1(dh1), .r1(dr1),
-    .f0v(li_v && !dh0), .f0a(lq_addr[li_e]), .f0t(li_rdy), .f1v(df1v), .f1a(df1a), .f1t(df1t),
-    .iv(snoop_we), .ia(snoop_addr), .misses(stat_dmiss), .accesses_unused());
+    .lc(lq_addr[ld_e]), .hc(dhc), .dc(ddc),
+    .f0v(li_v && !dh0 && cacheable(lq_addr[li_e])), .f0a(lq_addr[li_e]), .f0t(li_rdy), .fd0(dl0_data),
+    .f1v(df1v && cacheable(df1a)), .f1a(df1a), .f1t(df1t), .fd1(dl1_data),
+    .sv(su_v), .sa(dmem_waddr), .sd(dmem_wdata), .sm(dmem_wstrb),
+    .iv(snoop_we), .ia(snoop_addr), .misses(stat_dmiss));
 `endif
 
-  logic ld_v; logic [LW-1:0] ld_e; logic [31:0] ld_val;
   assign dmem_raddr = amo_go ? {lq_addr[lq_h][31:2], 2'b00} : {lq_addr[ld_e][31:2], 2'b00};
   always_comb begin
     logic stop, found, fi, unk; logic [LW-1:0] p; logic [31:0] w, sh;
@@ -485,7 +498,7 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
       end
     end
     li_v = fi && !flush;
-    li_rdy = dh0 ? ((dr0 > now + (L1_LAT-2)) ? dr0 : now + (L1_LAT-2))
+    li_rdy = (dh0 || !cacheable(lq_addr[li_e])) ? ((dh0 && dr0 > now + (L1_LAT-2)) ? dr0 : now + (L1_LAT-2))
                  : now + ((l2_hit[0] ? L2_LAT : MEM_LAT) - 2);
     ld_v = 0; ld_e = 0; found = 0;
     begin
@@ -495,9 +508,11 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
           ld_e = LW'(i); best = lrel[i]; found = 1;
         end
     end
-    ld_v = found && !flush && !amo_go;
-    // пересылка из старших сохранений: на каждый байт — самое молодое из них
-    w = dmem_rdata;
+    // строку успели вытеснить или стёрла запись другого ядра — загрузка идёт в кэш заново
+    ld_nack = found && !flush && !amo_go && cacheable(lq_addr[ld_e]) && !dhc;
+    ld_v = found && !flush && !amo_go && !ld_nack;
+    // данные: из L1D, для устройств — напрямую; поверх — пересылка из старших сохранений
+    w = cacheable(lq_addr[ld_e]) ? ddc : dmem_rdata;
     begin
       logic [LW-1:0] bb [0:3]; logic bf [0:3];
       for (int b=0;b<4;b++) begin bb[b] = '0; bf[b] = 0; end
@@ -637,6 +652,8 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
       dmem_wdata = lq_f3[sidx][1:0]==2'd0 ? {4{lq_data[sidx][7:0]}} : lq_f3[sidx][1:0]==2'd1 ? {2{lq_data[sidx][15:0]}} : lq_data[sidx];
       dmem_wstrb = !do_st ? 4'b0 : lq_f3[sidx][1:0]==2'd0 ? (4'b0001 << o) : lq_f3[sidx][1:0]==2'd1 ? (o[1] ? 4'b1100 : 4'b0011) : 4'b1111;
     end
+    su_v = (do_st || (amo_go && amo_wr)) && cacheable(dmem_waddr) && dmem_wstrb != 4'd0;
+    su_a = dmem_waddr;
     if (amo_cand && !dh1) begin df1v = 1; df1a = lq_addr[lq_h]; end
     else begin df1v = do_st; df1a = lq_addr[sidx]; end
     df1t = now + (l2_hit[2] ? L2_LAT : MEM_LAT);
@@ -703,6 +720,7 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
       if (dv_busy && dv_ready) begin rb_done[dv_rob] <= 1; dv_busy <= 0; end
       if (li_v) begin lq_iss[li_e] <= 1; lq_rdy[li_e] <= li_rdy; end
       if (ld_v) begin rb_done[lq_rob[ld_e]] <= 1; lq_done[ld_e] <= 1; end
+      if (ld_nack) lq_iss[ld_e] <= 0;
       if (amo_go) begin
         rb_done[lq_rob[lq_h]] <= 1;
         if (lq_aop[lq_h]==5'b00010) begin resv_v <= 1; resv_a <= lq_addr[lq_h]; end
