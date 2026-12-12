@@ -1,0 +1,61 @@
+# Загрузка Linux на core_ooo4 в симуляции (Verilator): образ fw_payload.bin из прогона linux_build.
+name: linux_boot
+on:
+  workflow_dispatch:
+    inputs:
+      build_run:
+        description: "id прогона linux_build"
+        required: true
+      max_cycles:
+        description: "предел тактов"
+        default: "1500000000"
+permissions:
+  actions: read
+  contents: read
+jobs:
+  boot:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 350
+    env:
+      VL_VER: v5.032
+    steps:
+      - uses: actions/checkout@v4
+      - name: кэш Verilator
+        id: vlc
+        uses: actions/cache@v4
+        with:
+          path: ~/vl
+          key: verilator-${{ env.VL_VER }}
+      - name: сборка Verilator
+        if: steps.vlc.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y git help2man perl python3 make autoconf g++ flex bison ccache libfl2 libfl-dev zlib1g zlib1g-dev
+          git clone --depth 1 -b "$VL_VER" https://github.com/verilator/verilator.git vsrc
+          cd vsrc && autoconf && ./configure --prefix="$HOME/vl" && make -j"$(nproc)" && make install
+      - name: образ
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download "${{ inputs.build_run }}" -n linux-images -D img
+          find img -type f | xargs ls -la
+      - name: модель
+        run: |
+          export PATH="$HOME/vl/bin:$PATH"
+          verilator --cc --exe --main --timing -Wno-fatal -Wno-lint -Wno-style -DW4 --top-module tb_linux \
+            -O3 --x-assign fast --x-initial fast --output-split 20000 \
+            -Mdir obj tb/tb_linux.sv rtl/cache.sv rtl/div_iter.sv rtl/core_ooo4.sv -o Vsim
+          make -j"$(nproc)" -C obj -f Vtb_linux.mk OPT_FAST=-O2 OPT_SLOW=-O1 OPT_GLOBAL=-O2 Vsim
+      - name: загрузка Linux
+        run: |
+          BIN=$(find img -name fw_payload.bin | head -1)
+          set +e
+          timeout 320m ./obj/Vsim +bin="$BIN" +max=${{ inputs.max_cycles }} 2>&1 | tee console.log
+          echo "код выхода: ${PIPESTATUS[0]}"
+          exit 0
+      - name: журнал
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-console
+          path: console.log

@@ -18,7 +18,7 @@ module tb_linux;
   logic [95:0] l2qa; logic [2:0] l2qv, l2h; logic [31:0] dmiss, imiss;
   l2_shared #(.NP(3)) l2(.clk(clk), .rst(rst), .qa(l2qa), .qv(l2qv), .hit(l2h));
 
-  logic [63:0] mtcmp = 64'hFFFFFFFF_FFFFFFFF; logic msip = 0;
+  logic [63:0] mtcmp = 64'hFFFFFFFF_FFFFFFFF; logic msip = 0; logic [7:0] lcr = 0;
   wire mtip = 64'(cyc) >= mtcmp;          // без знака: mtimecmp = все единицы — «никогда»
   function automatic logic [31:0] rdmux(input logic [31:0] a);
     case (a)
@@ -69,7 +69,8 @@ module tb_linux;
   always @(posedge clk) if (!rst) begin
     cyc++; inst += rc;
     if (ws != 0) begin
-      if (wa == 32'h10000000 && ws[0]) begin
+      if ({wa[31:2], 2'b00} == 32'h10000000 && ws[3]) lcr <= wd[31:24];          // LCR (смещение 3)
+      if ({wa[31:2], 2'b00} == 32'h10000000 && ws[0] && !lcr[7]) begin           // THR, если не DLAB
         $write("%c", wd[7:0]); $fflush();
         for (int i=0;i<5;i++) tail[i] = tail[i+1];
         tail[5] = wd[7:0];
@@ -77,7 +78,8 @@ module tb_linux;
           $display("\n[tb] приглашение входа: тактов=%0d команд=%0d IPC=%0.3f", cyc, inst, real'(inst)/real'(cyc));
           $finish;
         end
-      end else if (wa == 32'h02004000) mtcmp[31:0] <= wd;
+      end
+      if (wa == 32'h02004000) mtcmp[31:0] <= wd;
       else if (wa == 32'h02004004) mtcmp[63:32] <= wd;
       else if (wa == 32'h02000000) msip <= wd[0];
       else if (wa[31:28] == 4'h8)
