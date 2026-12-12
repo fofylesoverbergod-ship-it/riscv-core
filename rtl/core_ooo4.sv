@@ -250,6 +250,11 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
   // сброс и восстановление (объявления заранее)
   logic flush; logic [31:0] flush_pc;
   logic rec; logic [RW-1:0] rec_rob, rec_age; logic [CW-1:0] rec_ck; logic [31:0] rec_npc; logic rec_tk, rec_br;
+  // восстановление в два такта: такт 1 — найти ошибку и запомнить (rq_*), такт 2 — откатить (rec)
+  logic det; logic [RW-1:0] det_rob; logic [CW-1:0] det_ck; logic [31:0] det_npc; logic det_tk, det_br;
+  logic fl_pend; logic [NP-1:0] used_a;  // сброс в два такта: восстановить RAT из arat следующим тактом
+  always_comb begin used_a = '0; for (int i=0;i<32;i++) used_a[arat[i]] = 1'b1; end
+  logic rq_v; logic [RW-1:0] rq_rob; logic [CW-1:0] rq_ck; logic [31:0] rq_npc; logic rq_tk, rq_br;
   logic [NP-1:0] rec_free; logic [LW:0] rec_lqn;
   logic [LW-1:0] lrel [0:NL-1]; logic lval [0:NL-1];
   always_comb for (int i=0;i<NL;i++) begin lrel[i] = LW'(i) - lq_h; lval[i] = {1'b0, lrel[i]} < lq_n; end
@@ -363,6 +368,26 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
   logic [PW-1:0] rak [0:W*32-1];          // RAT после каждого слота (для снимков)
   logic [3:0]    nd; logic [3:0] nmem_nd;
   logic          dec_redir; logic [31:0] dec_tgt; logic [GH-1:0] dec_gh;
+  // первый установленный бит из 32 — деревом: {нашёлся, номер}
+  function automatic logic [5:0] ffirst(input logic [31:0] m);
+    logic tv [0:31]; logic [4:0] ti [0:31];
+    for (int i=0;i<32;i++) begin tv[i] = m[i]; ti[i] = 5'(i); end
+    for (int st=1; st<32; st*=2)
+      for (int i=0; i+st<32; i+=2*st)
+        if (!tv[i] && tv[i+st]) begin tv[i] = 1; ti[i] = ti[i+st]; end
+    return {tv[0], ti[0]};
+  endfunction
+  // LSQ: старшинство = позиция от головы; самая старая / самая молодая из маски — поворот + дерево
+  function automatic logic [LW:0] lq_oldest(input logic [NL-1:0] m);
+    logic [31:0] rr; logic [5:0] r; rr = '0;
+    for (int j=0;j<NL;j++) rr[j] = m[lq_h + LW'(j)];
+    r = ffirst(rr); return {r[5], lq_h + LW'(r[4:0])};
+  endfunction
+  function automatic logic [LW:0] lq_youngest(input logic [NL-1:0] m);
+    logic [31:0] rr; logic [5:0] r; rr = '0;
+    for (int j=0;j<NL;j++) rr[j] = m[lq_h + LW'(NL-1-j)];
+    r = ffirst(rr); return {r[5], lq_h + LW'(NL-1) - LW'(r[4:0])};
+  endfunction
   logic [$clog2(NP):0] nfree; logic [$clog2(NQ):0] iqfree; logic [CW:0] nck;
 
   always_comb begin
@@ -377,12 +402,21 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
       dmis[k] = !(dk[k].br || dk[k].jalr) && dpn[k] != dcn[k];
     end
     // свободные ресурсы: первые W физрегистров, мест в IQ, снимков
-    nfree = 0; nfp = 0; for (int k=0;k<W;k++) fpl[k] = 0;
-    for (int i=0;i<NP;i++) if (freev[i]) begin nfree = nfree + 1'b1; if (nfp < W) begin fpl[nfp] = PW'(i); nfp++; end end
-    iqfree = 0; niq = 0; for (int k=0;k<W;k++) iql[k] = 0;
-    for (int i=0;i<NQ;i++) if (!iq_v[i]) begin iqfree = iqfree + 1'b1; if (niq < W) begin iql[niq] = i[$clog2(NQ)-1:0]; niq++; end end
-    nck = 0; nckf = 0; for (int k=0;k<W;k++) ckl[k] = 0;
-    for (int i=0;i<NCK;i++) if (!ck_v[i]) begin nck = nck + 1'b1; if (nckf < W) begin ckl[nckf] = CW'(i); nckf++; end end
+    // свободные ресурсы по банкам (номер mod W): слот k группы берёт первое свободное из банка k — деревом;
+    // nfree/iqfree/nck = сколько банков не пусты; их первые свободные идут подряд (больше W за такт и не нужно)
+    begin
+      logic [31:0] m; logic [5:0] r; int cf, cq, cc;
+      nfree = 0; iqfree = 0; nck = 0; cf = 0; cq = 0; cc = 0;
+      for (int k=0;k<W;k++) begin fpl[k] = 0; iql[k] = 0; ckl[k] = 0; end
+      for (int k=0;k<W;k++) begin
+        m = '0; for (int j=0;j<NP/W;j++) m[j] = freev[j*W+k];
+        r = ffirst(m); if (r[5]) begin fpl[cf] = PW'(r[4:0]*W + k); cf++; nfree = nfree + 1'b1; end
+        m = '0; for (int j=0;j<NQ/W;j++) m[j] = !iq_v[j*W+k];
+        r = ffirst(m); if (r[5]) begin iql[cq] = $clog2(NQ)'(r[4:0]*W + k); cq++; iqfree = iqfree + 1'b1; end
+        m = '0; for (int j=0;j<NCK/W;j++) m[j] = !ck_v[j*W+k];
+        r = ffirst(m); if (r[5]) begin ckl[cc] = CW'(r[4:0]*W + k); cc++; nck = nck + 1'b1; end
+      end
+    end
     // переименование всей группы (применится только первые nd)
     for (int i=0;i<32;i++) ra[i] = rat[i];
     grp = 0; cwe = 0; ciq = 0; cmem = 0; cck = 0; nd = 0; ok = 1; seen_mis = 0; nmem_nd = 0;
@@ -406,7 +440,7 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
       end else ok = 0;
       if (dmis[k]) seen_mis = 1;
     end
-    if (flush || rec) begin nd = 0; nmem_nd = 0; end
+    if (flush || rec || fl_pend) begin nd = 0; nmem_nd = 0; end
     dec_redir = 0; dec_tgt = 0; dec_gh = 0;
     for (int k=W-1;k>=0;k--) if (k < nd && dmis[k]) begin dec_redir = 1; dec_tgt = dcn[k]; dec_gh = dgh[k]; end
   end
@@ -414,31 +448,35 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
   // ======================= ВЫДАЧА / ИСПОЛНЕНИЕ =======================
   logic [$clog2(NQ)-1:0] ia [0:NA-1], ig [0:NG-1], im;
   logic va [0:NA-1], vg [0:NG-1], vm;
+  // самая старая из отмеченных записей IQ — деревом (глубина log2 NQ), а не цепочкой из NQ сравнений
+  logic [RW-1:0] iq_age [0:NQ-1];
+  always_comb for (int i=0;i<NQ;i++) iq_age[i] = age_of(iq_rob[i]);
+  function automatic logic [$clog2(NQ):0] oldest(input logic [NQ-1:0] m, input logic [NQ*RW-1:0] ag);
+    logic tv [0:NQ-1]; logic [RW-1:0] ta [0:NQ-1]; logic [$clog2(NQ)-1:0] ti [0:NQ-1];
+    for (int i=0;i<NQ;i++) begin tv[i] = m[i]; ta[i] = ag[i*RW +: RW]; ti[i] = i[$clog2(NQ)-1:0]; end
+    for (int st=1; st<NQ; st*=2)
+      for (int i=0; i+st<NQ; i+=2*st)
+        if (tv[i+st] && (!tv[i] || ta[i+st] < ta[i])) begin tv[i] = 1; ta[i] = ta[i+st]; ti[i] = ti[i+st]; end
+    return {tv[0], ti[0]};
+  endfunction
   always_comb begin
-    logic [NQ-1:0] picked; logic [RW-1:0] best, age; logic f;
+    logic [NQ-1:0] picked, ma, mg, mm; logic [NQ*RW-1:0] ag; logic [$clog2(NQ):0] r;
     picked = 0;
+    for (int i=0;i<NQ;i++) begin
+      ag[i*RW +: RW] = iq_age[i];
+      ma[i] = iq_v[i] && iq_r1[i] && iq_r2[i] && iq_cls[i]==C_ALU;
+      mg[i] = iq_v[i] && iq_r1[i] && iq_r2[i] && iq_cls[i]==C_MEM;
+      mm[i] = iq_v[i] && iq_r1[i] && iq_r2[i] && iq_cls[i]==C_MD && (!iq_f3[i][2] || !dv_busy);
+    end
     for (int n=0;n<NA;n++) begin
-      va[n] = 0; ia[n] = 0; best = '1; f = 0;
-      for (int i=0;i<NQ;i++) if (iq_v[i] && iq_r1[i] && iq_r2[i] && iq_cls[i]==C_ALU && !picked[i]) begin
-        age = age_of(iq_rob[i]);
-        if (!f || age < best) begin ia[n] = i[$clog2(NQ)-1:0]; best = age; f = 1; end
-      end
-      va[n] = f && !flush; if (f) picked[ia[n]] = 1'b1;
+      r = oldest(ma & ~picked, ag); ia[n] = r[$clog2(NQ)-1:0]; va[n] = r[$clog2(NQ)] && !flush;
+      if (r[$clog2(NQ)]) picked[ia[n]] = 1'b1;
     end
     for (int n=0;n<NG;n++) begin
-      vg[n] = 0; ig[n] = 0; best = '1; f = 0;
-      for (int i=0;i<NQ;i++) if (iq_v[i] && iq_r1[i] && iq_r2[i] && iq_cls[i]==C_MEM && !picked[i]) begin
-        age = age_of(iq_rob[i]);
-        if (!f || age < best) begin ig[n] = i[$clog2(NQ)-1:0]; best = age; f = 1; end
-      end
-      vg[n] = f && !flush; if (f) picked[ig[n]] = 1'b1;
+      r = oldest(mg & ~picked, ag); ig[n] = r[$clog2(NQ)-1:0]; vg[n] = r[$clog2(NQ)] && !flush;
+      if (r[$clog2(NQ)]) picked[ig[n]] = 1'b1;
     end
-    vm = 0; im = 0; best = '1; f = 0;
-    for (int i=0;i<NQ;i++) if (iq_v[i] && iq_r1[i] && iq_r2[i] && iq_cls[i]==C_MD && (!iq_f3[i][2] || !dv_busy)) begin
-      age = age_of(iq_rob[i]);
-      if (!f || age < best) begin im = i[$clog2(NQ)-1:0]; best = age; f = 1; end
-    end
-    vm = f && !flush;
+    r = oldest(mm, ag); im = r[$clog2(NQ)-1:0]; vm = r[$clog2(NQ)] && !flush;
   end
 
   logic [31:0] xr [0:NA-1], xnpc [0:NA-1]; logic xtk [0:NA-1], xmis [0:NA-1];
@@ -463,12 +501,13 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
   // раннее восстановление: старшее из ошибившихся ветвлений
   always_comb begin
     logic [LW-1:0] p; logic [RW-1:0] best;
-    rec = 0; rec_rob = 0; rec_ck = 0; rec_npc = 0; rec_tk = 0; rec_br = 0; best = '1;
-    for (int n=0;n<NA;n++) if (va[n] && xmis[n] && (!rec || age_of(iq_rob[ia[n]]) < best)) begin
-      rec = 1; best = age_of(iq_rob[ia[n]]);
-      rec_rob = iq_rob[ia[n]]; rec_ck = iq_ck[ia[n]]; rec_npc = xnpc[n]; rec_tk = xtk[n]; rec_br = iq_br[ia[n]];
+    det = 0; det_rob = 0; det_ck = 0; det_npc = 0; det_tk = 0; det_br = 0; best = '1;
+    for (int n=0;n<NA;n++) if (va[n] && xmis[n] && (!det || age_of(iq_rob[ia[n]]) < best)) begin
+      det = 1; best = age_of(iq_rob[ia[n]]);
+      det_rob = iq_rob[ia[n]]; det_ck = iq_ck[ia[n]]; det_npc = xnpc[n]; det_tk = xtk[n]; det_br = iq_br[ia[n]];
     end
-    if (flush) rec = 0;
+    // откат по запомненному с прошлого такта
+    rec = rq_v && !flush; rec_rob = rq_rob; rec_ck = rq_ck; rec_npc = rq_npc; rec_tk = rq_tk; rec_br = rq_br;
     rec_age = age_of(rec_rob);
     rec_free = '0;
     for (int i=0;i<NR;i++)
@@ -508,11 +547,12 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
   assign pq_addr = 0; assign pq_pend = 0; assign pq2_addr = 0; assign pq2_pend = 0;
 `else
   localparam WBC = 1;                     // L1D с обратной записью, MESI
+
   always_comb begin
-    logic f; logic [LW-1:0] best;
-    f = 0; best = '1; pq_addr = lq_addr[lq_h];
+    logic [NL-1:0] m; logic [LW:0] r;
+    for (int i=0;i<NL;i++) m[i] = lval[i] && lq_st[i];
     // первое сохранение в LSQ (в порядке программы); AMO у головы ROB — важнее
-    for (int i=0;i<NL;i++) if (lval[i] && lq_st[i] && (!f || lrel[i] < best)) begin best = lrel[i]; f = 1; pq_addr = lq_addr[i]; end
+    r = lq_oldest(m); pq_addr = r[LW] ? lq_addr[r[LW-1:0]] : lq_addr[lq_h];
     if (rob_n >= 1 && rb_amo[rob_h]) pq_addr = lq_addr[lq_h];
   end
   assign dl1_v = df1v && cacheable(df1a) && !bus_conf(df1a) && !gm_wait(df1a);
@@ -536,8 +576,7 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
     li_v = 0; li_e = 0; stop = 0; fi = 0; unk = 0;
     // самая старая загрузка, готовая идти в кэш: каждая запись сравнивает свой возраст сама
     begin
-      logic [LW-1:0] best;
-      best = '1;
+      logic [NL-1:0] m; logic [LW:0] r;
       for (int j=0;j<NL;j++) begin
         logic blk, ukn;
         blk = 0; ukn = 0;
@@ -546,20 +585,18 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
           if (lq_st[i] && !lq_av[i]) ukn = 1;
         end
         // загрузка обгоняет сохранения с неизвестным адресом, если её нет в таблице «осторожных»
-        if (lval[j] && !lq_st[j] && !lq_amo[j] && lq_av[j] && !lq_done[j] && !lq_iss[j] && !blk && !(ukn && lq_wt[j]) &&
-            (!fi || lrel[j] < best)) begin li_e = LW'(j); best = lrel[j]; fi = 1; end
+        m[j] = lval[j] && !lq_st[j] && !lq_amo[j] && lq_av[j] && !lq_done[j] && !lq_iss[j] && !blk && !(ukn && lq_wt[j]);
       end
+      r = lq_oldest(m); fi = r[LW]; li_e = r[LW-1:0];
     end
     li_v = fi && !flush;
     li_rdy = (dh0 || !cacheable(lq_addr[li_e])) ? ((dh0 && dr0 > now + (L1_LAT-2)) ? dr0 : now + (L1_LAT-2))
                  : now + ((l2_hit[0] ? L2_LAT : MEM_LAT) - 2);
     ld_v = 0; ld_e = 0; found = 0;
     begin
-      logic [LW-1:0] best; best = '1;
-      for (int i=0;i<NL;i++)
-        if (lval[i] && !lq_st[i] && !lq_amo[i] && lq_iss[i] && !lq_done[i] && lq_rdy[i] <= now && (!found || lrel[i] < best)) begin
-          ld_e = LW'(i); best = lrel[i]; found = 1;
-        end
+      logic [NL-1:0] m; logic [LW:0] r;
+      for (int i=0;i<NL;i++) m[i] = lval[i] && !lq_st[i] && !lq_amo[i] && lq_iss[i] && !lq_done[i] && lq_rdy[i] <= now;
+      r = lq_oldest(m); found = r[LW]; ld_e = r[LW-1:0];
     end
     // строку успели вытеснить или стёрла запись другого ядра — загрузка идёт в кэш заново
     ld_nack = found && !flush && !amo_go && cacheable(lq_addr[ld_e]) && !dhc;
@@ -567,16 +604,17 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
     // данные: из L1D, для устройств — напрямую; поверх — пересылка из старших сохранений
     w = cacheable(lq_addr[ld_e]) ? ddc : dmem_rdata;
     begin
-      logic [LW-1:0] bb [0:3]; logic bf [0:3];
-      for (int b=0;b<4;b++) begin bb[b] = '0; bf[b] = 0; end
-      for (int i=0;i<NL;i++)
-        if (lval[i] && lrel[i] < lrel[ld_e] && lq_st[i] && lq_av[i] && lq_addr[i][31:2]==lq_addr[ld_e][31:2]) begin
-          logic [31:0] sd; logic [3:0] sm; logic [1:0] o;
-          o  = lq_addr[i][1:0];
-          sd = lq_f3[i][1:0]==2'd0 ? {4{lq_data[i][7:0]}} : lq_f3[i][1:0]==2'd1 ? {2{lq_data[i][15:0]}} : lq_data[i];
-          sm = lq_f3[i][1:0]==2'd0 ? (4'b0001 << o) : lq_f3[i][1:0]==2'd1 ? (o[1] ? 4'b1100 : 4'b0011) : 4'b1111;
-          for (int b=0;b<4;b++) if (sm[b] && (!bf[b] || lrel[i] > bb[b])) begin w[b*8 +: 8] = sd[b*8 +: 8]; bb[b] = lrel[i]; bf[b] = 1; end
-        end
+      // по каждому байту — самое молодое из старших сохранений в то же слово
+      logic [NL-1:0] bm [0:3]; logic [31:0] sd [0:NL-1]; logic [LW:0] r;
+      for (int i=0;i<NL;i++) begin
+        logic [3:0] sm; logic [1:0] o; logic hit;
+        o  = lq_addr[i][1:0];
+        hit = lval[i] && lrel[i] < lrel[ld_e] && lq_st[i] && lq_av[i] && lq_addr[i][31:2]==lq_addr[ld_e][31:2];
+        sd[i] = lq_f3[i][1:0]==2'd0 ? {4{lq_data[i][7:0]}} : lq_f3[i][1:0]==2'd1 ? {2{lq_data[i][15:0]}} : lq_data[i];
+        sm = lq_f3[i][1:0]==2'd0 ? (4'b0001 << o) : lq_f3[i][1:0]==2'd1 ? (o[1] ? 4'b1100 : 4'b0011) : 4'b1111;
+        for (int b=0;b<4;b++) bm[b][i] = hit && sm[b];
+      end
+      for (int b=0;b<4;b++) begin r = lq_youngest(bm[b]); if (r[LW]) w[b*8 +: 8] = sd[r[LW-1:0]][b*8 +: 8]; end
     end
     sh = w >> {lq_addr[ld_e][1:0], 3'b000};
     case (lq_f3[ld_e])
@@ -658,6 +696,8 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
     for (int k=0;k<W;k++) begin
       ch[k] = rob_h + RW'(k);
       cm[k] = 0;
+      // за ветвлением, ошибку которого откатываем в этом такте, — неверный путь: не отставлять
+      if (rq_v && age_of(ch[k]) > age_of(rq_rob)) ok = 0;
       if (ok && k == 0 && irq_take) begin
         // прерывание: берём перед головой ROB, она выполнится после возврата
         trap_go = 1; trap_cause = 32'h80000000 | ((mip_v & mie_v & 32'h080) != 0 ? 32'd7 : (mip_v & mie_v & 32'h800) != 0 ? 32'd11 : 32'd3);
@@ -752,7 +792,7 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
       t_tick <= 0;
       for (int i=0;i<NT;i++) for (int j=0;j<(1<<TI);j++) begin t_v[i][j] <= 0; t_u[i][j] <= 0; end
 `endif
-      ghr <= 0; ras_tp <= 0; aras_tp <= 0; wtab <= '0; wt_tick <= 0;
+      ghr <= 0; ras_tp <= 0; aras_tp <= 0; wtab <= '0; wt_tick <= 0; rq_v <= 0; fl_pend <= 0;
       cs_mie <= 0; cs_mpie <= 0; cs_mtie <= 0; cs_msie <= 0; cs_meie <= 0;
       cs_mtvec <= 0; cs_mepc <= 0; cs_mcause <= 0; cs_mtval <= 0; cs_mscratch <= 0; cs_mcycle <= 0; cs_minstret <= 0;
       for (int i=0;i<NCK;i++) ck_v[i] <= 0;
@@ -761,6 +801,7 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
       rdy <= '1;
     end else begin
       now <= now + 1;
+      fl_pend <= 0;
 `ifdef TAGE
       t_tick <= t_tick + 1'b1;
       if (&t_tick) for (int i=0;i<NT;i++) for (int j=0;j<(1<<TI);j++) t_u[i][j] <= 2'd0;
@@ -771,7 +812,7 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
         rb_done[iq_rob[ia[n]]] <= 1; rb_tk[iq_rob[ia[n]]] <= xtk[n]; rb_npc[iq_rob[ia[n]]] <= xnpc[n];
         rb_misp[iq_rob[ia[n]]] <= 0; iq_v[ia[n]] <= 0;
         if (xtk[n] && xnpc[n][1]) begin rb_exc[iq_rob[ia[n]]] <= 1; rb_cause[iq_rob[ia[n]]] <= 4'd0; rb_tval[iq_rob[ia[n]]] <= xnpc[n]; end
-        if (iq_br[ia[n]] || iq_jalr[ia[n]]) ck_v[iq_ck[ia[n]]] <= 0;
+        if ((iq_br[ia[n]] || iq_jalr[ia[n]]) && !xmis[n]) ck_v[iq_ck[ia[n]]] <= 0;   // ошибившееся — освободит откат
       end
       if (m_v[MUL_LAT-1]) rb_done[m_rob[MUL_LAT-1]] <= 1;
       if (dv_busy && dv_ready) begin rb_done[dv_rob] <= 1; dv_busy <= 0; end
@@ -956,6 +997,10 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
       end
 
       // ---------- раннее восстановление ----------
+      // запомнить найденную ошибку, если она старше той, что откатывается сейчас
+      if (det && !flush && (!rec || age_of(det_rob) < rec_age)) begin
+        rq_v <= 1; rq_rob <= det_rob; rq_ck <= det_ck; rq_npc <= det_npc; rq_tk <= det_tk; rq_br <= det_br;
+      end else rq_v <= 0;
       if (rec) begin
         pcf <= rec_npc;
         fq_h <= 0; fq_t <= 0; fq_n <= 0;
@@ -993,8 +1038,11 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
         for (int i=0;i<MUL_LAT;i++) m_v[i] <= 0;
         dv_busy <= 0;
         for (int i=0;i<NCK;i++) ck_v[i] <= 0;
-        for (int i=0;i<32;i++) rat[i] <= arat_n[i];
-        freev <= ~used_n;
+        fl_pend <= 1;                   // RAT и свободные регистры — в следующем такте, из уже записанного arat
+      end
+      if (fl_pend) begin
+        for (int i=0;i<32;i++) rat[i] <= arat[i];
+        freev <= ~used_a;
         rdy <= '1;
       end
     end
