@@ -1,15 +1,17 @@
 // Окружение riscv-tests для машинного режима (по образцу env/p из riscv-test-env, лицензия BSD).
-// Итог — запись в tohost (0x10000000): 1 = PASS, (номер<<1)|1 = FAIL. Только M-режим: S/U нет.
+// Итог — запись в tohost (0x10000000): 1 = PASS, (номер<<1)|1 = FAIL. Режимы M, S, U: init задаёт, в каком режиме пойдёт тест.
 #ifndef _ENV_PHYSICAL_SINGLE_CORE_H
 #define _ENV_PHYSICAL_SINGLE_CORE_H
 #include "encoding.h"
 #define TOHOST_ADDR 0x10000000
 #define RVTEST_RV64U .macro init; .endm
 #define RVTEST_RV32U .macro init; .endm
-#define RVTEST_RV64M .macro init; .endm
-#define RVTEST_RV32M .macro init; .endm
-#define RVTEST_RV64S .macro init; .endm
-#define RVTEST_RV32S .macro init; .endm
+#define RVTEST_ENABLE_SUPERVISOR li a0, MSTATUS_MPP & (MSTATUS_MPP >> 1); csrs mstatus, a0; li a0, SIP_SSIP | SIP_STIP; csrs mideleg, a0;
+#define RVTEST_ENABLE_MACHINE li a0, MSTATUS_MPP; csrs mstatus, a0;
+#define RVTEST_RV64M .macro init; RVTEST_ENABLE_MACHINE; .endm
+#define RVTEST_RV32M .macro init; RVTEST_ENABLE_MACHINE; .endm
+#define RVTEST_RV64S .macro init; RVTEST_ENABLE_SUPERVISOR; .endm
+#define RVTEST_RV32S .macro init; RVTEST_ENABLE_SUPERVISOR; .endm
 #define TESTNUM gp
 #define INIT_XREG li x1,0; li x2,0; li x3,0; li x4,0; li x5,0; li x6,0; li x7,0; li x8,0; li x9,0; li x10,0; \
   li x11,0; li x12,0; li x13,0; li x14,0; li x15,0; li x16,0; li x17,0; li x18,0; li x19,0; li x20,0; \
@@ -43,8 +45,13 @@ write_tohost: \
 2: j 2b; \
 reset_vector: \
   INIT_XREG; li TESTNUM, 0; \
+  csrwi mie, 0; csrwi medeleg, 0; csrwi mideleg, 0; \
   la t0, trap_vector; csrw mtvec, t0; \
-  csrwi mstatus, 0; init; EXTRA_INIT; EXTRA_INIT_TIMER; \
+  la t0, stvec_handler; beqz t0, 1f; csrw stvec, t0; \
+  li t0, (1 << CAUSE_LOAD_PAGE_FAULT) | (1 << CAUSE_STORE_PAGE_FAULT) | (1 << CAUSE_FETCH_PAGE_FAULT) | \
+         (1 << CAUSE_MISALIGNED_FETCH) | (1 << CAUSE_USER_ECALL) | (1 << CAUSE_BREAKPOINT); \
+  csrw medeleg, t0; \
+1: csrwi mstatus, 0; init; EXTRA_INIT; EXTRA_INIT_TIMER; \
   la t0, 1f; csrw mepc, t0; csrr a0, mhartid; mret; \
 1:
 #define RVTEST_CODE_END unimp

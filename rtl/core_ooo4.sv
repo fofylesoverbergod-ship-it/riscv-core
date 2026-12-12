@@ -126,10 +126,12 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
       OP_SYS: begin
         d.noiq = 1;
         if (ir[14:12] == 3'b000) begin
-          if (ir == 32'h00000073)      begin d.exc = 1; d.ecode = 4'd11; end   // ecall из M
+          if (ir == 32'h00000073)      begin d.exc = 1; d.ecode = 4'd11; end   // ecall: причина 8+режим — при отставке
           else if (ir == 32'h00100073) begin d.exc = 1; d.ecode = 4'd3;  end   // ebreak
           else if (ir == 32'h30200073) d.sys = 1;                               // mret
-          else if (ir == 32'h10500073) ;                                        // wfi = nop
+          else if (ir == 32'h10200073) d.sys = 1;                               // sret
+          else if (ir == 32'h10500073) d.sys = 1;                               // wfi = nop, но TW проверяется у головы
+          else if (ir[31:25] == 7'b0001001 && ir[11:7] == 5'd0) d.sys = 1;      // sfence.vma
           else begin d.exc = 1; d.ecode = 4'd2; end
         end else if (ir[14:12] == 3'b100) begin d.exc = 1; d.ecode = 4'd2; end
         else begin d.sys = 1; d.we = 1; d.use1 = !ir[14]; end                  // csrr*: исполняется у головы ROB
@@ -209,6 +211,12 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
   // машинный режим: CSR
   logic        cs_mie, cs_mpie, cs_mtie, cs_msie, cs_meie;
   logic [31:0] cs_mtvec, cs_mepc, cs_mcause, cs_mtval, cs_mscratch;
+  // режимы S и U
+  logic [1:0]  cs_priv, cs_mpp;            // 3 M, 1 S, 0 U
+  logic        cs_sie, cs_spie, cs_spp, cs_mprv, cs_sum, cs_mxr, cs_tvm, cs_tw, cs_tsr;
+  logic        cs_ssie, cs_stie, cs_seie, cs_ssip, cs_stip, cs_seip;
+  logic [31:0] cs_medeleg, cs_mideleg, cs_stvec, cs_sepc, cs_scause, cs_stval, cs_sscratch, cs_satp;
+  logic [2:0]  cs_mcen, cs_scen;           // mcounteren / scounteren: CY TM IR
   logic [63:0] cs_mcycle, cs_minstret;
   logic [31:0]   rb_pc [0:NR-1], rb_npc [0:NR-1];
   logic [4:0]    rb_rd [0:NR-1];
@@ -652,44 +660,83 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
   logic [PW-1:0] arat_n [0:31]; logic [NP-1:0] used_n, freed;
   logic [31:0]   aras_n [0:7]; logic [2:0] aras_tp_n;
   // ---- CSR у головы ROB ----
-  logic        trap_go, csr_go, mret_go, irq_take; logic [31:0] trap_cause, trap_tval;
-  logic [31:0] cr_ir, cr_old, cr_new, cr_src; logic [11:0] cr_a; logic cr_wr, cr_ok;
-  wire  [31:0] mip_v = {20'd0, 1'b0, 3'd0, irq_timer, 3'd0, irq_soft, 3'd0};
-  wire  [31:0] mie_v = {20'd0, cs_meie, 3'd0, cs_mtie, 3'd0, cs_msie, 3'd0};
+  logic        trap_go, csr_go, mret_go, sret_go, irq_take, irq_s, trap_s; logic [31:0] trap_cause, trap_tval, irq_cause;
+  logic [31:0] cr_ir, cr_old, cr_new, cr_src; logic [11:0] cr_a; logic cr_wr, cr_ok, cr_csr;
+  wire  [31:0] mip_v = {20'd0, 1'b0, 1'b0, cs_seip, 1'b0, irq_timer, 1'b0, cs_stip, 1'b0, irq_soft, 1'b0, cs_ssip, 1'b0};
+  wire  [31:0] mie_v = {20'd0, cs_meie, 1'b0, cs_seie, 1'b0, cs_mtie, 1'b0, cs_stie, 1'b0, cs_msie, 1'b0, cs_ssie, 1'b0};
+  wire  [31:0] mst_v = {9'd0, cs_tsr, cs_tw, cs_tvm, cs_mxr, cs_sum, cs_mprv, 4'd0, cs_mpp, 2'd0, cs_spp,
+                        cs_mpie, 1'b0, cs_spie, 1'b0, cs_mie, 1'b0, cs_sie, 1'b0};
+  localparam logic [31:0] SST_M = 32'h000C0122;   // видимое через sstatus: SIE SPIE SPP SUM MXR
+  function automatic logic [31:0] pick_irq(input logic [31:0] x);   // приоритет MEI MSI MTI SEI SSI STI
+    return x[11] ? 32'd11 : x[3] ? 32'd3 : x[7] ? 32'd7 : x[9] ? 32'd9 : x[1] ? 32'd1 : 32'd5;
+  endfunction
   always_comb begin
+    logic [31:0] pend, mp, sp; logic m_en, s_en;
     cr_ir = rb_tval[rob_h]; cr_a = cr_ir[31:20];
     cr_src = cr_ir[14] ? {27'd0, cr_ir[19:15]} : prf[rb_p1[rob_h]];
     cr_wr = cr_ir[13:12] == 2'b01 || cr_ir[19:15] != 5'd0;
+    cr_csr = cr_ir[14:12] != 3'b000;
     cr_ok = 1; cr_old = 0;
     case (cr_a)
-      12'h300: cr_old = {19'd0, 2'b11, 3'd0, cs_mpie, 3'd0, cs_mie, 3'd0};   // mstatus, MPP=M навсегда
+      12'h300: cr_old = mst_v;
       12'h310: cr_old = 0;                                                     // mstatush
-      12'h301: cr_old = 32'h40001101;                                          // misa: RV32 I M A
+      12'h301: cr_old = 32'h40141101;                                          // misa: RV32 I M A S U
+      12'h302: cr_old = cs_medeleg;
+      12'h303: cr_old = cs_mideleg;
       12'h304: cr_old = mie_v;
       12'h305: cr_old = cs_mtvec;
+      12'h306: cr_old = {29'd0, cs_mcen};
       12'h340: cr_old = cs_mscratch;
       12'h341: cr_old = cs_mepc;
       12'h342: cr_old = cs_mcause;
       12'h343: cr_old = cs_mtval;
       12'h344: cr_old = mip_v;
+      12'h100: cr_old = mst_v & SST_M;
+      12'h104: cr_old = mie_v & cs_mideleg;
+      12'h105: cr_old = cs_stvec;
+      12'h106: cr_old = {29'd0, cs_scen};
+      12'h140: cr_old = cs_sscratch;
+      12'h141: cr_old = cs_sepc;
+      12'h142: cr_old = cs_scause;
+      12'h143: cr_old = cs_stval;
+      12'h144: cr_old = mip_v & cs_mideleg;
+      12'h180: begin cr_old = cs_satp; if (cs_priv == 2'd1 && cs_tvm) cr_ok = 0; end
       12'hF11, 12'hF12, 12'hF13, 12'hF15: cr_old = 0;
       12'hF14: cr_old = HARTID;
-      12'hB00, 12'hC00, 12'hC01: cr_old = cs_mcycle[31:0];
-      12'hB80, 12'hC80, 12'hC81: cr_old = cs_mcycle[63:32];
-      12'hB02, 12'hC02: cr_old = cs_minstret[31:0];
-      12'hB82, 12'hC82: cr_old = cs_minstret[63:32];
-      12'h306, 12'h320: cr_old = 0;
-      12'h7A0: cr_old = 1;                                                     // tselect: триггеров отладки нет (жёстко)                                            // mcounteren, mcountinhibit
+      12'hB00: cr_old = cs_mcycle[31:0];
+      12'hB80: cr_old = cs_mcycle[63:32];
+      12'hB02: cr_old = cs_minstret[31:0];
+      12'hB82: cr_old = cs_minstret[63:32];
+      12'hC00, 12'hC01, 12'hC02, 12'hC80, 12'hC81, 12'hC82: begin
+        cr_old = cr_a[1] ? (cr_a[7] ? cs_minstret[63:32] : cs_minstret[31:0]) : (cr_a[7] ? cs_mcycle[63:32] : cs_mcycle[31:0]);
+        if (cs_priv != 2'd3 && !cs_mcen[cr_a[1:0]]) cr_ok = 0;
+        if (cs_priv == 2'd0 && !cs_scen[cr_a[1:0]]) cr_ok = 0;
+      end
+      12'h320: cr_old = 0;                                                     // mcountinhibit
+      12'h7A0: cr_old = 1;                                                     // tselect: триггеров отладки нет (жёстко)
       default: cr_ok = 0;
     endcase
     if (cr_wr && cr_a[11:10] == 2'b11) cr_ok = 0;                             // запись в регистр только для чтения
+    if (cr_a[9:8] > cs_priv) cr_ok = 0;                                       // регистр старшего режима
+    // системные команды без CSR
+    if (!cr_csr) begin
+      if (cr_ir == 32'h30200073)      cr_ok = cs_priv == 2'd3;                                    // mret
+      else if (cr_ir == 32'h10200073) cr_ok = cs_priv == 2'd3 || (cs_priv == 2'd1 && !cs_tsr);    // sret
+      else if (cr_ir == 32'h10500073) cr_ok = cs_priv == 2'd3 || !cs_tw;                          // wfi
+      else                            cr_ok = cs_priv == 2'd3 || (cs_priv == 2'd1 && !cs_tvm);    // sfence.vma
+    end
     cr_new = cr_ir[13:12] == 2'b01 ? cr_src : cr_ir[13:12] == 2'b10 ? (cr_old | cr_src) : (cr_old & ~cr_src);
-    irq_take = cs_mie && (mip_v & mie_v) != 0 && rob_n != 0 && !rb_amo[rob_h];
+    // прерывания: делегированные — в S, если сейчас не M и S разрешён
+    pend = mip_v & mie_v; mp = pend & ~cs_mideleg; sp = pend & cs_mideleg;
+    m_en = cs_priv != 2'd3 || cs_mie; s_en = cs_priv == 2'd0 || (cs_priv == 2'd1 && cs_sie);
+    irq_s = !(m_en && mp != 0) && s_en && sp != 0;
+    irq_cause = 32'h80000000 | pick_irq(irq_s ? sp : mp);
+    irq_take = ((m_en && mp != 0) || irq_s) && rob_n != 0 && !rb_amo[rob_h];
   end
   always_comb begin
     logic ok; int nst, nmem;
     ok = 1; nst = 0; nmem = 0; nc = 0; nm = 0; flush = 0; flush_pc = 0; do_st = 0; sidx = lq_h; fh = rob_h;
-    trap_go = 0; csr_go = 0; mret_go = 0; trap_cause = 0; trap_tval = 0; ic_inv = 0;
+    trap_go = 0; csr_go = 0; mret_go = 0; sret_go = 0; trap_s = 0; trap_cause = 0; trap_tval = 0; ic_inv = 0;
     for (int i=0;i<32;i++) arat_n[i] = arat[i];
     for (int i=0;i<8;i++) aras_n[i] = aras[i];
     aras_tp_n = aras_tp; freed = '0;
@@ -700,19 +747,23 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
       if (rq_v && age_of(ch[k]) > age_of(rq_rob)) ok = 0;
       if (ok && k == 0 && irq_take) begin
         // прерывание: берём перед головой ROB, она выполнится после возврата
-        trap_go = 1; trap_cause = 32'h80000000 | ((mip_v & mie_v & 32'h080) != 0 ? 32'd7 : (mip_v & mie_v & 32'h800) != 0 ? 32'd11 : 32'd3);
-        flush = 1; fh = ch[0]; flush_pc = cs_mtvec; ok = 0;
+        trap_go = 1; trap_cause = irq_cause; trap_s = irq_s;
+        flush = 1; fh = ch[0]; flush_pc = irq_s ? cs_stvec : cs_mtvec; ok = 0;
       end else if (ok && RW'(k) < rob_n && (rb_exc[ch[k]] || rb_sys[ch[k]])) begin
         // исключения и системные команды — только у головы ROB, по одной
         if (k == 0) begin
           flush = 1; fh = ch[0];
-          if (rb_exc[ch[0]] || (rb_tval[ch[0]] != 32'h30200073 && !cr_ok)) begin
+          if (rb_exc[ch[0]] || !cr_ok) begin
             trap_go = 1; trap_cause = rb_exc[ch[0]] ? {28'd0, rb_cause[ch[0]]} : 32'd2;
-            trap_tval = rb_tval[ch[0]]; flush_pc = cs_mtvec;
+            if (rb_exc[ch[0]] && rb_cause[ch[0]] == 4'd11) trap_cause = 32'd8 + {30'd0, cs_priv};   // ecall из U/S/M
+            trap_tval = rb_tval[ch[0]];
+            trap_s = cs_priv != 2'd3 && cs_medeleg[trap_cause[4:0]];
+            flush_pc = trap_s ? cs_stvec : cs_mtvec;
           end else begin
             cm[0] = 1; nc = 1;
             if (rb_tval[ch[0]] == 32'h30200073) begin mret_go = 1; flush_pc = cs_mepc; end
-            else begin csr_go = 1; flush_pc = rb_pc[ch[0]] + 32'd4; end
+            else if (rb_tval[ch[0]] == 32'h10200073) begin sret_go = 1; flush_pc = cs_sepc; end
+            else begin csr_go = cr_csr; flush_pc = rb_pc[ch[0]] + 32'd4; end
             if (rb_we[ch[0]]) begin arat_n[rb_rd[ch[0]]] = rb_pd[ch[0]]; freed[rb_stale[ch[0]]] = 1'b1; end
           end
         end
@@ -795,6 +846,10 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
       ghr <= 0; ras_tp <= 0; aras_tp <= 0; wtab <= '0; wt_tick <= 0; rq_v <= 0; fl_pend <= 0;
       cs_mie <= 0; cs_mpie <= 0; cs_mtie <= 0; cs_msie <= 0; cs_meie <= 0;
       cs_mtvec <= 0; cs_mepc <= 0; cs_mcause <= 0; cs_mtval <= 0; cs_mscratch <= 0; cs_mcycle <= 0; cs_minstret <= 0;
+      cs_priv <= 2'd3; cs_mpp <= 0; cs_sie <= 0; cs_spie <= 0; cs_spp <= 0; cs_mprv <= 0; cs_sum <= 0; cs_mxr <= 0;
+      cs_tvm <= 0; cs_tw <= 0; cs_tsr <= 0; cs_ssie <= 0; cs_stie <= 0; cs_seie <= 0; cs_ssip <= 0; cs_stip <= 0; cs_seip <= 0;
+      cs_medeleg <= 0; cs_mideleg <= 0; cs_stvec <= 0; cs_sepc <= 0; cs_scause <= 0; cs_stval <= 0; cs_sscratch <= 0; cs_satp <= 0;
+      cs_mcen <= 0; cs_scen <= 0;
       for (int i=0;i<NCK;i++) ck_v[i] <= 0;
       for (int i=0;i<32;i++) begin rat[i] <= PW'(i); arat[i] <= PW'(i); end
       for (int i=0;i<NP;i++) begin prf[i] <= 0; freev[i] <= (i >= 32); end
@@ -862,8 +917,26 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
       if (csr_go) begin
         if (rb_we[rob_h]) prf[rb_pd[rob_h]] <= cr_old;
         if (cr_wr) case (cr_a)
-          12'h300: begin cs_mie <= cr_new[3]; cs_mpie <= cr_new[7]; end
-          12'h304: begin cs_msie <= cr_new[3]; cs_mtie <= cr_new[7]; cs_meie <= cr_new[11]; end
+          12'h300: begin
+            cs_sie <= cr_new[1]; cs_mie <= cr_new[3]; cs_spie <= cr_new[5]; cs_mpie <= cr_new[7]; cs_spp <= cr_new[8];
+            if (cr_new[12:11] != 2'b10) cs_mpp <= cr_new[12:11];
+            cs_mprv <= cr_new[17]; cs_sum <= cr_new[18]; cs_mxr <= cr_new[19]; cs_tvm <= cr_new[20]; cs_tw <= cr_new[21]; cs_tsr <= cr_new[22];
+          end
+          12'h100: begin cs_sie <= cr_new[1]; cs_spie <= cr_new[5]; cs_spp <= cr_new[8]; cs_sum <= cr_new[18]; cs_mxr <= cr_new[19]; end
+          12'h302: cs_medeleg <= cr_new & 32'h0000B3FF;
+          12'h303: cs_mideleg <= cr_new & 32'h00000222;
+          12'h304: begin cs_ssie <= cr_new[1]; cs_msie <= cr_new[3]; cs_stie <= cr_new[5]; cs_mtie <= cr_new[7]; cs_seie <= cr_new[9]; cs_meie <= cr_new[11]; end
+          12'h344: begin cs_ssip <= cr_new[1]; cs_stip <= cr_new[5]; cs_seip <= cr_new[9]; end
+          12'h306: cs_mcen <= cr_new[2:0];
+          12'h104: begin if (cs_mideleg[1]) cs_ssie <= cr_new[1]; if (cs_mideleg[5]) cs_stie <= cr_new[5]; if (cs_mideleg[9]) cs_seie <= cr_new[9]; end
+          12'h105: cs_stvec <= {cr_new[31:2], 2'b00};
+          12'h106: cs_scen <= cr_new[2:0];
+          12'h140: cs_sscratch <= cr_new;
+          12'h141: cs_sepc <= {cr_new[31:2], 2'b00};
+          12'h142: cs_scause <= cr_new;
+          12'h143: cs_stval <= cr_new;
+          12'h144: if (cs_mideleg[1]) cs_ssip <= cr_new[1];
+          12'h180: if (!cr_new[31]) cs_satp <= cr_new;         // пока без MMU: принимается только Bare
           12'h305: cs_mtvec <= {cr_new[31:2], 2'b00};
           12'h340: cs_mscratch <= cr_new;
           12'h341: cs_mepc <= {cr_new[31:2], 2'b00};
@@ -876,10 +949,17 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
           default: ;
         endcase
       end
-      if (mret_go) begin cs_mie <= cs_mpie; cs_mpie <= 1'b1; end
-      if (trap_go) begin
+      if (mret_go) begin
+        cs_mie <= cs_mpie; cs_mpie <= 1'b1; cs_priv <= cs_mpp; cs_mpp <= 2'd0; if (cs_mpp != 2'd3) cs_mprv <= 0;
+      end
+      if (sret_go) begin cs_sie <= cs_spie; cs_spie <= 1'b1; cs_priv <= {1'b0, cs_spp}; cs_spp <= 0; cs_mprv <= 0; end
+      if (trap_go && trap_s) begin
+        cs_sepc <= rb_pc[rob_h]; cs_scause <= trap_cause; cs_stval <= trap_tval;
+        cs_spie <= cs_sie; cs_sie <= 1'b0; cs_spp <= cs_priv[0]; cs_priv <= 2'd1;
+      end
+      if (trap_go && !trap_s) begin
         cs_mepc <= rb_pc[rob_h]; cs_mcause <= trap_cause; cs_mtval <= trap_tval;
-        cs_mpie <= cs_mie; cs_mie <= 1'b0;
+        cs_mpie <= cs_mie; cs_mie <= 1'b0; cs_mpp <= cs_priv; cs_priv <= 2'd3;
       end
 
       // ---------- отставка ----------

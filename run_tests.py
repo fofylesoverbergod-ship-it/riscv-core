@@ -17,7 +17,8 @@ os.environ["PATH"] = os.pathsep.join([
     os.environ["PATH"]])
 ISA = os.path.join(ROOT, "third_party", "riscv-tests-isa")
 BUILD = os.path.join(ROOT, "build")
-SKIP = {"ma_data",   # невыровненный доступ — не поддерживаем (по спецификации допустимо ловушкой)
+SKIP = {"dirty",     # нужен MMU (биты A/D) — следующий шаг
+        "ma_data",   # невыровненный доступ — не поддерживаем (по спецификации допустимо ловушкой)
         "pmpaddr"}   # PMP нет (0 областей — допустимо), тест требует хотя бы одну
 
 def sh(cmd):
@@ -95,14 +96,14 @@ def main():
     sim = build_sim(rtl)
     tests = sorted(glob.glob(os.path.join(ISA, "rv32ui", "*.S"))) + sorted(glob.glob(os.path.join(ISA, "rv32um", "*.S"))) + \
         (sorted(glob.glob(os.path.join(ISA, "rv32ua", "*.S"))) if "-DOOO" in defs_for(rtl) else []) + \
-        (sorted(glob.glob(os.path.join(ISA, "rv32mi", "*.S"))) if "-DW4" in defs_for(rtl) else [])
+        (sorted(glob.glob(os.path.join(ISA, "rv32mi", "*.S")) + glob.glob(os.path.join(ISA, "rv32si", "*.S"))) if "-DW4" in defs_for(rtl) else [])
     ok = bad = 0
     for t in tests:
         name = os.path.basename(os.path.dirname(t)) + "-" + os.path.basename(t)[:-2]
         if os.path.basename(t)[:-2] in SKIP:
             continue
         try:
-            hexf = build_prog(t, name, env=os.path.join("env", "mi") if "rv32mi" in t else "env")
+            hexf = build_prog(t, name, env=os.path.join("env", "mi") if ("rv32mi" in t or "rv32si" in t) else "env")
         except RuntimeError as e:
             print(f"{name:22} BUILD ERROR\n{e}"); bad += 1; continue
         r = run_sim(sim, hexf, 200000)
