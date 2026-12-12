@@ -36,3 +36,5 @@ CONFIG_BLK_DEV_INITRD=y
 # CONFIG_FB is not set
 # CONFIG_SECURITY is not set
 # CONFIG_DEBUG_INFO is not set
+# CONFIG_VT is not set
+# CONFIG_VGA_CONSOLE is not set
