@@ -35,7 +35,13 @@ jobs:
         run: |
           source /OpenROAD-flow-scripts/env.sh && cd /OpenROAD-flow-scripts/flow
           REPO=$GITHUB_WORKSPACE make DESIGN_CONFIG=$GITHUB_WORKSPACE/flow/${{ inputs.design }}/config.mk cts
-      - name: 5 разводка
+      - name: 5a глобальная разводка
+        if: inputs.until != 'cts'
+        shell: bash
+        run: |
+          source /OpenROAD-flow-scripts/env.sh && cd /OpenROAD-flow-scripts/flow
+          REPO=$GITHUB_WORKSPACE make DESIGN_CONFIG=$GITHUB_WORKSPACE/flow/${{ inputs.design }}/config.mk grt
+      - name: 5b детальная разводка
         if: inputs.until != 'cts'
         shell: bash
         run: |
