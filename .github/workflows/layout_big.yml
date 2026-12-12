@@ -1,0 +1,125 @@
+name: layout-big
+# Цепочка задач для большого ядра: каждая задача — до 6 часов, состояние ORFS передаётся архивом.
+on:
+  workflow_dispatch:
+    inputs:
+      design:
+        description: "папка в flow/"
+        default: ooo4
+
+env:
+  FLOW: /OpenROAD-flow-scripts/flow
+  CFG: flow/${{ inputs.design }}/config.mk
+
+jobs:
+  synth:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    container: openroad/orfs:latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: 1 синтез
+        shell: bash
+        run: |
+          source /OpenROAD-flow-scripts/env.sh && cd $FLOW
+          REPO=$GITHUB_WORKSPACE make DESIGN_CONFIG=$GITHUB_WORKSPACE/$CFG synth
+      - name: сохранить состояние
+        if: always()
+        shell: bash
+        run: cd $FLOW && tar czf $GITHUB_WORKSPACE/state.tgz results logs reports objects
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: state-synth, path: state.tgz, retention-days: 5 }
+
+  place:
+    needs: synth
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    container: openroad/orfs:latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: state-synth }
+      - name: 2-4 план, размещение, тактовое дерево
+        shell: bash
+        run: |
+          source /OpenROAD-flow-scripts/env.sh && cd $FLOW && tar xzf $GITHUB_WORKSPACE/state.tgz
+          export REPO=$GITHUB_WORKSPACE D=$GITHUB_WORKSPACE/$CFG
+          make DESIGN_CONFIG=$D do-floorplan
+          make DESIGN_CONFIG=$D do-place
+          make DESIGN_CONFIG=$D do-cts
+      - name: сохранить состояние
+        if: always()
+        shell: bash
+        run: cd $FLOW && tar czf $GITHUB_WORKSPACE/state.tgz results logs reports objects
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: state-place, path: state.tgz, retention-days: 5 }
+
+  grt:
+    needs: place
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    container: openroad/orfs:latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: state-place }
+      - name: 5a глобальная разводка
+        shell: bash
+        run: |
+          source /OpenROAD-flow-scripts/env.sh && cd $FLOW && tar xzf $GITHUB_WORKSPACE/state.tgz
+          REPO=$GITHUB_WORKSPACE make DESIGN_CONFIG=$GITHUB_WORKSPACE/$CFG do-grt
+      - name: сохранить состояние
+        if: always()
+        shell: bash
+        run: cd $FLOW && tar czf $GITHUB_WORKSPACE/state.tgz results logs reports objects
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: state-grt, path: state.tgz, retention-days: 5 }
+
+  route:
+    needs: grt
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    container: openroad/orfs:latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: state-grt }
+      - name: 5b детальная разводка
+        shell: bash
+        run: |
+          source /OpenROAD-flow-scripts/env.sh && cd $FLOW && tar xzf $GITHUB_WORKSPACE/state.tgz
+          REPO=$GITHUB_WORKSPACE make DESIGN_CONFIG=$GITHUB_WORKSPACE/$CFG do-route
+      - name: сохранить состояние
+        if: always()
+        shell: bash
+        run: cd $FLOW && tar czf $GITHUB_WORKSPACE/state.tgz results logs reports objects
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: state-route, path: state.tgz, retention-days: 5 }
+
+  finish:
+    needs: route
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    container: openroad/orfs:latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: state-route }
+      - name: 6 финиш и картинки
+        shell: bash
+        run: |
+          source /OpenROAD-flow-scripts/env.sh && cd $FLOW && tar xzf $GITHUB_WORKSPACE/state.tgz
+          REPO=$GITHUB_WORKSPACE make DESIGN_CONFIG=$GITHUB_WORKSPACE/$CFG do-finish
+          D=$(ls -d results/sky130hd/*/base | head -1)
+          mkdir -p $GITHUB_WORKSPACE/layout-out
+          export ODB=$(ls $D/*.odb | sort | tail -1) OUT=$GITHUB_WORKSPACE/layout-out QT_QPA_PLATFORM=offscreen
+          openroad -no_init -exit $GITHUB_WORKSPACE/flow/render.tcl || true
+          cp -r reports logs $GITHUB_WORKSPACE/layout-out/ || true
+          cp $D/6_final.gds $GITHUB_WORKSPACE/layout-out/ 2>/dev/null || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: layout-big-${{ inputs.design }}, path: layout-out }

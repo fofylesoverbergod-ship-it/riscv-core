@@ -14,3 +14,4 @@ export SKIP_INCREMENTAL_REPAIR = 1
 export SKIP_CTS_REPAIR_TIMING  = 1
 export SKIP_LAST_GASP          = 1
 export LEC_CHECK               = 0
+export ABC_AREA               = 1
