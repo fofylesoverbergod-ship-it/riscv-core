@@ -1,0 +1,23 @@
+name: linux-qemu
+on:
+  workflow_dispatch:
+    inputs:
+      build_run: { description: "run id сборки linux_build", required: true }
+jobs:
+  qemu:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: qemu
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq qemu-system-misc
+      - name: образ
+        env: { GH_TOKEN: "${{ github.token }}" }
+        run: gh run download ${{ inputs.build_run }} -R ${{ github.repository }} -n linux-images -D img
+      - name: загрузка в QEMU (эталон)
+        run: |
+          f=$(find img -name fw_payload.bin | head -1)
+          (timeout 600 qemu-system-riscv32 -M virt -cpu rv32,c=false,f=false,d=false -m 128M -smp 1 -nographic -bios $f > qemu.log 2>&1 || true)
+          tail -40 qemu.log
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: qemu-console, path: qemu.log }
