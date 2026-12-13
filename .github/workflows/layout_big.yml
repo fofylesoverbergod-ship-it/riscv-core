@@ -51,6 +51,18 @@ jobs:
           make DESIGN_CONFIG=$D do-floorplan
           make DESIGN_CONFIG=$D do-place
           make DESIGN_CONFIG=$D do-cts
+      - name: худшие пути по разным концам
+        if: always()
+        shell: bash
+        run: |
+          source /OpenROAD-flow-scripts/env.sh && cd $FLOW
+          export REPO=$GITHUB_WORKSPACE D=$GITHUB_WORKSPACE/$CFG
+          printf 'report_checks -path_delay max -group_path_count 60 -endpoint_path_count 1 -format summary\nreport_checks -path_delay max -group_path_count 10 -endpoint_path_count 1 -format full\nexit\n' \
+            | timeout 3000 make DESIGN_CONFIG=$D open_cts > $GITHUB_WORKSPACE/paths.txt 2>&1 || true
+          tail -5 $GITHUB_WORKSPACE/paths.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: { name: timing-paths, path: paths.txt, retention-days: 10 }
       - name: сохранить состояние
         if: always()
         shell: bash
