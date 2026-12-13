@@ -45,7 +45,7 @@ jobs:
           verilator --cc --exe --main --timing -Wno-fatal -Wno-lint -Wno-style -DW4 --top-module tb_linux \
             -O3 --x-assign fast --x-initial fast --output-split 20000 \
             -Mdir obj tb/tb_linux.sv rtl/cache.sv rtl/div_iter.sv rtl/core_ooo4.sv -o Vsim
-          make -j"$(nproc)" -C obj -f Vtb_linux.mk OPT_FAST=-O2 OPT_SLOW=-O1 OPT_GLOBAL=-O2 Vsim
+          make -j"$(nproc)" -C obj -f Vtb_linux.mk OBJCACHE= OPT_FAST=-O2 OPT_SLOW=-O1 OPT_GLOBAL=-O2 Vsim
       - name: загрузка Linux
         run: |
           BIN=$(find img -name fw_payload.bin | head -1)
