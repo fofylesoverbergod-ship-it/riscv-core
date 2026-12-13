@@ -624,6 +624,9 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
   endfunction
   logic dh1w; logic [31:0] dd1;           // строка для AMO у головы: есть ли право записи, слово данных
   logic [3:0] st_strb;
+  // запись наружу (устройства; без L1D — вся память) идёт через регистр: отставка не тянется до порта
+  logic [31:0] st_a, st_d; logic sb_v; logic [31:0] sb_a, sb_d; logic [3:0] sb_m;
+  assign dmem_waddr = sb_a; assign dmem_wdata = sb_d; assign dmem_wstrb = sb_v ? sb_m : 4'b0;
   assign dl0_addr = {lq_addr[li_e][31:6], 6'd0};
   assign dl1_addr = {df1a[31:6], 6'd0};
 `ifdef SYNTHESIS
@@ -652,7 +655,7 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
     .lc(lq_addr[ld_e]), .hc(dhc), .dc(ddc),
     .f0v(dl0_v), .f0a(lq_addr[li_e]), .f0t(li_rdy), .fd0(dl0_data), .f0sh(dl0_sh),
     .f1v(dl1_v), .f1a(df1a), .f1t(df1t), .fd1(dl1_data),
-    .sv(su_v), .sa(dmem_waddr), .sd(dmem_wdata), .sm(st_strb),
+    .sv(su_v), .sa(st_a), .sd(st_d), .sm(st_strb),
     .gs_v(o_gs_v), .gs_a(o_gs_a), .ps_hit(ps_hit), .ps_m(ps_m), .ps_d(ps_d),
     .gm_v(o_gm_v), .gm_a(o_gm_a), .pm_m(pm_m), .pm_d(pm_d),
     .pi_a(o_if_a), .pi_m(pi_m), .pi_d(pi_d), .po_a(il_addr), .po_m(po_m), .po_d(po_d), .pw_a(pw_a), .pw_m(pw_m), .pw_d(pw_d),
@@ -689,9 +692,12 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
     end
     // строку успели вытеснить или стёрла запись другого ядра — загрузка идёт в кэш заново
     ld_nack = found && !flush && !amo_go && cacheable(lq_addr[ld_e]) && !dhc;
-    ld_v = found && !flush && !amo_go && !ld_nack;
+    ld_v = found && !flush && !amo_go && !ld_nack && !(sb_v && !cacheable(lq_addr[ld_e]));   // устройство: сначала дописать
     // данные: из L1D, для устройств — напрямую; поверх — пересылка из старших сохранений
     w = cacheable(lq_addr[ld_e]) ? ddc : dmem_rdata;
+    // сохранение, отставленное в прошлом такте, ещё в регистре записи — взять из него
+    if (sb_v && sb_a[31:2] == lq_addr[ld_e][31:2] && cacheable(lq_addr[ld_e]))
+      for (int b=0;b<4;b++) if (sb_m[b]) w[b*8 +: 8] = sb_d[b*8 +: 8];
     begin
       // по каждому байту — самое молодое из старших сохранений в то же слово
       logic [NL-1:0] bm [0:3]; logic [31:0] sd [0:NL-1]; logic [LW:0] r;
@@ -718,7 +724,7 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
   always_comb begin
     logic [31:0] o, b; o = WBC ? dd1 : dmem_rdata; b = lq_data[lq_h];
     amo_cand = !flush && rob_n >= 1 && rb_amo[rob_h] && !rb_done[rob_h] && lq_n >= 1 && lq_amo[lq_h] && lq_av[lq_h] && !amo_block;
-    amo_go = amo_cand && dh1 && dh1w && dr1 <= now && !bus_conf(lq_addr[lq_h]) && !(WBC && gm_wait(lq_addr[lq_h]));
+    amo_go = amo_cand && !sb_v && dh1 && dh1w && dr1 <= now && !bus_conf(lq_addr[lq_h]) && !(WBC && gm_wait(lq_addr[lq_h]));
     amo_wr = 1; amo_rd = o; amo_new = b;
     case (lq_aop[lq_h])
       5'b00010: amo_wr = 0;
@@ -873,16 +879,15 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
   always_comb begin
     logic [1:0] o; o = lq_addr[sidx][1:0];
     if (amo_go) begin
-      dmem_waddr = {lq_addr[lq_h][31:2], 2'b00}; dmem_wdata = amo_new; st_strb = amo_wr ? 4'b1111 : 4'b0000;
+      st_a = {lq_addr[lq_h][31:2], 2'b00}; st_d = amo_new; st_strb = amo_wr ? 4'b1111 : 4'b0000;
     end else begin
-      dmem_waddr = {lq_addr[sidx][31:2], 2'b00};
-      dmem_wdata = lq_f3[sidx][1:0]==2'd0 ? {4{lq_data[sidx][7:0]}} : lq_f3[sidx][1:0]==2'd1 ? {2{lq_data[sidx][15:0]}} : lq_data[sidx];
+      st_a = {lq_addr[sidx][31:2], 2'b00};
+      st_d = lq_f3[sidx][1:0]==2'd0 ? {4{lq_data[sidx][7:0]}} : lq_f3[sidx][1:0]==2'd1 ? {2{lq_data[sidx][15:0]}} : lq_data[sidx];
       st_strb = !do_st ? 4'b0 : lq_f3[sidx][1:0]==2'd0 ? (4'b0001 << o) : lq_f3[sidx][1:0]==2'd1 ? (o[1] ? 4'b1100 : 4'b0011) : 4'b1111;
     end
     // в память напрямую — только устройства (с обратной записью кэшируемое пишется лишь в L1D)
-    dmem_wstrb = (WBC && cacheable(dmem_waddr)) ? 4'b0 : st_strb;
-    su_v = (do_st || (amo_go && amo_wr)) && cacheable(dmem_waddr) && st_strb != 4'd0;
-    su_a = dmem_waddr;
+    su_v = (do_st || (amo_go && amo_wr)) && cacheable(st_a) && st_strb != 4'd0;
+    su_a = st_a;
     if (amo_cand && (!dh1 || (WBC && !dh1w))) begin df1v = 1; df1a = lq_addr[lq_h]; end
     else if (amo_go && amo_wr) begin df1v = 1; df1a = lq_addr[lq_h]; end
     else begin df1v = do_st; df1a = lq_addr[sidx]; end
@@ -938,10 +943,12 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
       for (int i=0;i<NCK;i++) ck_v[i] <= 0;
       for (int i=0;i<32;i++) begin rat[i] <= PW'(i); arat[i] <= PW'(i); end
       for (int i=0;i<NP;i++) begin prf[i] <= 0; freev[i] <= (i >= 32); end
-      rdy <= '1;
+      rdy <= '1; sb_v <= 0; sb_a <= 0; sb_d <= 0; sb_m <= 0;
     end else begin
       now <= now + 1;
       fl_pend <= 0;
+      sb_v <= (WBC ? !cacheable(st_a) : 1'b1) && st_strb != 4'd0;
+      sb_a <= st_a; sb_d <= st_d; sb_m <= st_strb;
 `ifdef TAGE
       t_tick <= t_tick + 1'b1;
       if (&t_tick) for (int i=0;i<NT;i++) for (int j=0;j<(1<<TI);j++) t_u[i][j] <= 2'd0;
