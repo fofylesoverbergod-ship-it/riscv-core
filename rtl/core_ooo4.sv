@@ -270,7 +270,10 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
   logic [31:0]   xs_imm [0:NA-1], xs_pc [0:NA-1], xs_pn [0:NA-1];
   logic [PW-1:0] xs_p1 [0:NA-1], xs_p2 [0:NA-1], xs_pd [0:NA-1];
   logic [RW-1:0] xs_rob [0:NA-1];
-  logic          xv [0:NA-1];
+  logic          xv [0:NA-1], xc [0:NA-1];   // исполнилась / отменена (операнда не оказалось — повтор из IQ)
+  logic [$clog2(NQ)-1:0] xs_q [0:NA-1];
+  logic          iq_iss [0:NQ-1];            // ALU-операция выдана, запись держится до подтверждения
+  logic pl_v; logic [LW-1:0] pl_e;           // загрузка, которая, вероятно, завершится в следующем такте
   logic [$clog2(NQ)-1:0] ia [0:NA-1], ig [0:NG-1], im;
   logic va [0:NA-1], vg [0:NG-1], vm;
   logic fl_pend; logic [NP-1:0] used_a;  // сброс в два такта: восстановить RAT из arat следующим тактом
@@ -291,7 +294,8 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
   function automatic logic sw(input logic [PW-1:0] p);
     logic h; h = 0;
     for (int n=0;n<NA;n++) if (va[n] && iq_we[ia[n]] && iq_pd[ia[n]]==p) h = 1;
-    if (m_v[MUL_LAT-2] && m_we[MUL_LAT-2] && m_pd[MUL_LAT-2]==p) h = 1;   // умножение запишет результат в конце следующего такта
+    if (m_v[MUL_LAT-2] && m_we[MUL_LAT-2] && m_pd[MUL_LAT-2]==p) h = 1;
+    if (pl_v && lq_we[pl_e] && lq_pd[pl_e]==p) h = 1;                    // спекулятивно: загрузка, скорее всего, завершится   // умножение запишет результат в конце следующего такта
     return h;
   endfunction
 
@@ -491,7 +495,7 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
     picked = 0;
     for (int i=0;i<NQ;i++) begin
       ag[i*RW +: RW] = iq_age[i];
-      ma[i] = iq_v[i] && iq_r1[i] && iq_r2[i] && iq_cls[i]==C_ALU;
+      ma[i] = iq_v[i] && !iq_iss[i] && iq_r1[i] && iq_r2[i] && iq_cls[i]==C_ALU;
       mg[i] = iq_v[i] && iq_r1[i] && iq_r2[i] && iq_cls[i]==C_MEM;
       mm[i] = iq_v[i] && iq_r1[i] && iq_r2[i] && iq_cls[i]==C_MD && (!iq_f3[i][2] || !dv_busy);
     end
@@ -572,7 +576,8 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
   always_comb begin
     for (int n=0;n<NA;n++) begin
       logic [31:0] a, b, oa, ob, tgt;
-      xv[n] = xs_v[n] && !flush;
+      xv[n] = xs_v[n] && !flush && rdy[xs_p1[n]] && rdy[xs_p2[n]];
+      xc[n] = xs_v[n] && !flush && !(rdy[xs_p1[n]] && rdy[xs_p2[n]]);
       a  = prf[xs_p1[n]]; b = prf[xs_p2[n]];
       oa = xs_asrc[n]==2'd1 ? xs_pc[n] : xs_asrc[n]==2'd2 ? 32'd0 : a;
       ob = xs_bimm[n] ? xs_imm[n] : b;
@@ -693,6 +698,11 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
     // строку успели вытеснить или стёрла запись другого ядра — загрузка идёт в кэш заново
     ld_nack = found && !flush && !amo_go && cacheable(lq_addr[ld_e]) && !dhc;
     ld_v = found && !flush && !amo_go && !ld_nack && !(sb_v && !cacheable(lq_addr[ld_e]));   // устройство: сначала дописать
+    begin
+      logic [NL-1:0] m; logic [LW:0] r;
+      for (int i=0;i<NL;i++) m[i] = (lval[i] && !lq_st[i] && !lq_amo[i] && !lq_done[i] && ((lq_iss[i] && lq_rdy[i] <= now + 32'd1 && !(found && ld_e == LW'(i))) || (li_v && li_e == LW'(i) && li_rdy <= now + 32'd1)));
+      r = lq_oldest(m); pl_v = r[LW] && !flush; pl_e = r[LW-1:0];
+    end
     // данные: из L1D, для устройств — напрямую; поверх — пересылка из старших сохранений
     w = cacheable(lq_addr[ld_e]) ? ddc : dmem_rdata;
     // сохранение, отставленное в прошлом такте, ещё в регистре записи — взять из него
@@ -960,6 +970,12 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
         rb_misp[xs_rob[n]] <= 0;
         if (xtk[n] && xnpc[n][1]) begin rb_exc[xs_rob[n]] <= 1; rb_cause[xs_rob[n]] <= 4'd0; rb_tval[xs_rob[n]] <= xnpc[n]; end
         if ((xs_br[n] || xs_jalr[n]) && !xmis[n]) ck_v[xs_ck[n]] <= 0;   // ошибившееся — освободит откат
+        iq_v[xs_q[n]] <= 0;
+      end else if (xc[n]) begin
+        // разбудили раньше, чем пришёл операнд: обратно в IQ, ждать настоящего пробуждения
+        iq_iss[xs_q[n]] <= 0;
+        if (!rdy[xs_p1[n]]) iq_r1[xs_q[n]] <= 0;
+        if (!rdy[xs_p2[n]]) iq_r2[xs_q[n]] <= 0;
       end
       // выбор ALU: запись уходит из IQ в стадию исполнения; выбранное в такт отката и моложе него — не исполнять
       for (int n=0;n<NA;n++) begin
@@ -968,10 +984,8 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
         xs_we[n] <= iq_we[ia[n]]; xs_asrc[n] <= iq_asrc[ia[n]]; xs_alu[n] <= iq_alu[ia[n]]; xs_f3[n] <= iq_f3[ia[n]];
         xs_ck[n] <= iq_ck[ia[n]]; xs_imm[n] <= iq_imm[ia[n]]; xs_pc[n] <= iq_pc[ia[n]]; xs_pn[n] <= iq_pn[ia[n]];
         xs_p1[n] <= iq_p1[ia[n]]; xs_p2[n] <= iq_p2[ia[n]]; xs_pd[n] <= iq_pd[ia[n]]; xs_rob[n] <= iq_rob[ia[n]];
-        if (va[n]) begin
-          iq_v[ia[n]] <= 0;
-          if (iq_we[ia[n]]) rdy[iq_pd[ia[n]]] <= 1'b1;
-        end
+        xs_q[n] <= ia[n];
+        if (va[n]) iq_iss[ia[n]] <= 1;
       end
       if (m_v[MUL_LAT-1]) rb_done[m_rob[MUL_LAT-1]] <= 1;
       if (dv_busy && dv_ready) begin rb_done[dv_rob] <= 1; dv_busy <= 0; end
@@ -1171,7 +1185,7 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
           ck_v[sck[k]] <= 1; ck_rob[sck[k]] <= r;
         end
         if (!d.noiq) begin
-          iq_v[q] <= 1; iq_cls[q] <= (d.ld | d.st | d.amo) ? C_MEM : d.md ? C_MD : C_ALU;
+          iq_v[q] <= 1; iq_iss[q] <= 0; iq_cls[q] <= (d.ld | d.st | d.amo) ? C_MEM : d.md ? C_MD : C_ALU;
           iq_alu[q] <= d.alu; iq_asrc[q] <= d.asrc; iq_bimm[q] <= d.bimm; iq_f3[q] <= d.f3;
           iq_imm[q] <= d.imm; iq_pc[q] <= dpc[k]; iq_pn[q] <= dpn[k];
           iq_br[q] <= d.br; iq_jal[q] <= d.jal; iq_jalr[q] <= d.jalr; iq_st[q] <= d.st | d.amo;
