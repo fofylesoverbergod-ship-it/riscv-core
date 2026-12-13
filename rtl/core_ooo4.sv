@@ -632,8 +632,13 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
   // запись наружу (устройства; без L1D — вся память) идёт через регистр: отставка не тянется до порта
   logic [31:0] st_a, st_d; logic sb_v; logic [31:0] sb_a, sb_d; logic [3:0] sb_m;
   assign dmem_waddr = sb_a; assign dmem_wdata = sb_d; assign dmem_wstrb = sb_v ? sb_m : 4'b0;
+`ifdef SYNTHESIS
+  // без L1D запросов заполнения и модели L2 нет: выходы для модели тестбенча не нужны
+  assign dl0_addr = '0; assign dl1_addr = '0;
+`else
   assign dl0_addr = {lq_addr[li_e][31:6], 6'd0};
   assign dl1_addr = {df1a[31:6], 6'd0};
+`endif
 `ifdef SYNTHESIS
   localparam WBC = 0;
   assign dh0 = 1'b1; assign dh1 = 1'b1; assign dr0 = 32'd0; assign dr1 = 32'd0; assign stat_dmiss = 32'd0;
@@ -902,8 +907,13 @@ module core_ooo4 #(parameter RESET_PC = 32'h0, parameter HARTID = 0, parameter W
     else if (amo_go && amo_wr) begin df1v = 1; df1a = lq_addr[lq_h]; end
     else begin df1v = do_st; df1a = lq_addr[sidx]; end
     df1t = now + (l2_hit[2] ? L2_LAT : MEM_LAT);
+`ifdef SYNTHESIS
+    l2_qa = {32'd0, pcp, 32'd0};
+    l2_qv = {1'b0, !ic_h && f_trok && !f_fault, 1'b0};
+`else
     l2_qa = {df1a, pcp, lq_addr[li_e]};
     l2_qv = {df1v, !ic_h && f_trok && !f_fault, li_v && !dh0};
+`endif
   end
 
   always_comb begin
